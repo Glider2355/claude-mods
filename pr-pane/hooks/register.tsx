@@ -4,25 +4,49 @@ import type { EngineInterface as Engine, Register } from 'claude-code'
 import type {
   ChildSession,
   DiffView,
+  IssueDetail,
+  IssueFilter,
+  IssueItem,
+  IssueList,
   PrCheckResult,
   PrFile,
   PrFiles,
   PrInfo,
   PrList,
+  PrListItem,
   PrSnapshot,
   PrTab,
+  RefInfo,
 } from '../types'
-import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
+import {
+  COMMENT_LIMIT,
+  ciSummary,
+  countChecks,
+  createdPrs,
+  currentRepo,
+  errorText,
+  loadFiles,
+  loadIssue,
+  loadIssues,
+  loadList,
+  loadPr,
+  loadRef,
+  sessionIds,
+} from './github'
 import { cutPatch, splitRows } from './split'
 import type { Side, SplitRow } from './split'
+import { closingNumbers, groupsOf, markOf, parseKey, textRefs, toolRefs, touchedKeys, urlKey } from './track'
+import type { Group, Mark, Tracking } from './track'
 import { baseName, dirName, statBlocks, treeOrder, treeRows } from './tree'
 
 const PANE = 'pr-pane'
 // ペインの下に出す。スクショで、どの版が動いているかが分かる。plugin.json の version と揃える。
-const VERSION = '0.4.0'
-const TITLE = 'PR'
+const VERSION = '0.6.0'
+const TITLE = 'PR・Issue'
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
+// 「担当」で、1 回の取り直しで名前を取りに行く issue / PR の数。
+const REF_BATCH = 20
 // 1 ファイルで一度に出す行。差分の大きいファイルを開いても、描く量（アプリに送る量）を抑える。
 const ROW_PAGE = 120
 // PR の差分を初めて開いたとき、上から（ツリーの順に）この行数に収まるファイルまでを開いておく。
@@ -77,19 +101,40 @@ const children = atom({ plugin: 'pr-pane', key: 'children' } as const, [] as Chi
   shape: 'children-1',
 })
 
-// 一覧と概要で PR に付ける印。mine はこのセッション、child は子セッション（サブエージェントか、
-// create_session で作ったセッション）が作ったもの。
-type Origin = 'mine' | 'child' | 'other'
+// このセッションが名指しした issue / PR と、サブエージェントが名指しした（か、頼まれた）issue / PR。
+// 鍵は小文字の "owner/repo#番号"。
+const touched = atom({ plugin: 'pr-pane', key: 'touched' } as const, [] as string[], {
+  shape: 'touched-1',
+})
+const childTouched = atom({ plugin: 'pr-pane', key: 'childTouched' } as const, [] as string[], {
+  shape: 'child-touched-1',
+})
+const branchPr = atom({ plugin: 'pr-pane', key: 'branchPr' } as const, '', { shape: 'branch-pr-1' })
+// 今のリポジトリ（小文字の "owner/repo"）。分からなければ ''。
+const repoName = atom({ plugin: 'pr-pane', key: 'repo' } as const, '', { shape: 'repo-1' })
+const issues = atom({ plugin: 'pr-pane', key: 'issues' } as const, { kind: 'idle' } as IssueList, {
+  shape: 'issues-1',
+})
+const issueFilter = atom({ plugin: 'pr-pane', key: 'issueFilter' } as const, 'open' as IssueFilter, {
+  shape: 'issue-filter-1',
+})
+const issue = atom({ plugin: 'pr-pane', key: 'issue' } as const, null as number | null, {
+  shape: 'issue-1',
+})
+const issueDetail = atom(
+  { plugin: 'pr-pane', key: 'issueDetail' } as const,
+  { kind: 'idle' } as IssueDetail,
+  { shape: 'issue-detail-1' },
+)
+const refInfo = atom({ plugin: 'pr-pane', key: 'refInfo' } as const, {} as Record<string, RefInfo>, {
+  shape: 'ref-info-1',
+})
 
-const ORIGIN_MARK: Record<Exclude<Origin, 'other'>, { mark: string; color: string; label: string }> = {
+// issue と PR に付ける印。mine はこのセッション、child は子セッション（サブエージェントか、
+// create_session で作ったセッション）が扱っているもの。
+const MARK: Record<Exclude<Mark, 'other'>, { mark: string; color: string; label: string }> = {
   mine: { mark: '★', color: 'claude', label: 'このセッション' },
   child: { mark: '◆', color: 'suggestion', label: '子セッション' },
-}
-
-// PR の URL から "owner/repo#番号" を作る。作った PR と一覧の PR を突き合わせる鍵。
-const prKey = (url: string) => {
-  const found = createdPrs(url)[0]
-  return found ? `${found.repo}#${found.number}` : ''
 }
 const selected = atom({ plugin: 'pr-pane', key: 'selected' } as const, null as number | null, {
   shape: 'selected-1',
@@ -101,6 +146,11 @@ const diffView = atom({ plugin: 'pr-pane', key: 'diffView' } as const, 'split' a
 let isRefreshing = false
 let isFetchingFiles = false
 let isFetchingList = false
+let isFetchingIssues = false
+let isFetchingRefs = false
+let fetchingIssue: number | null = null
+// 名前を取りに行って失敗した回数。3 回で諦める（読めないリポジトリの番号を取り続けない）。
+const refTries = new Map<string, number>()
 
 // 取り直した中身が前と同じなら書かない。書くとペイン全体（開いた差分も）が描き直され、
 // クラウドのセッションではそれがまるごとアプリに送られて重い。
@@ -226,15 +276,158 @@ async function fetchList($: Engine) {
   }
 }
 
+async function fetchIssues($: Engine) {
+  if (isFetchingIssues) return
+  isFetchingIssues = true
+  try {
+    // 取っている間に「開いている / 閉じた」を切り替えたら、切り替えたほうを取り直す。
+    for (let round = 0; round < 3; round++) {
+      const filter = await read($, issueFilter)
+      const now = await read($, issues)
+      if (now.kind !== 'ok' || now.filter !== filter) await update($, issues, (): IssueList => ({ kind: 'loading' }))
+      let next: IssueList
+      try {
+        const got = await loadIssues($, filter)
+        next = { kind: 'ok', filter, items: got.items, isCut: got.isCut, fetchedAt: Date.now() }
+      } catch (error) {
+        next = { kind: 'error', message: errorText(error), fetchedAt: Date.now() }
+      }
+      if ((await read($, issueFilter)) !== filter) continue
+      if (!sameButTime(await read($, issues), next)) await update($, issues, () => next)
+      return
+    }
+  } finally {
+    isFetchingIssues = false
+  }
+}
+
+async function fetchIssue($: Engine, number: number) {
+  if (fetchingIssue === number) return
+  fetchingIssue = number
+  const now = await read($, issueDetail)
+  if (!(now.kind === 'ok' && now.number === number)) {
+    await update($, issueDetail, (): IssueDetail => ({ kind: 'loading', number }))
+  }
+  let next: IssueDetail
+  try {
+    const got = await loadIssue($, number)
+    next = { kind: 'ok', number, issue: got.issue, comments: got.comments, fetchedAt: Date.now() }
+  } catch (error) {
+    next = { kind: 'error', number, message: errorText(error), fetchedAt: Date.now() }
+  } finally {
+    if (fetchingIssue === number) fetchingIssue = null
+  }
+  // 取っている間に別の issue を選んでいたら、書かない。
+  if ((await read($, issue)) !== number) return
+  if (!sameButTime(await read($, issueDetail), next)) await update($, issueDetail, () => next)
+}
+
+// 作った PR の鍵は GitHub の綴りのまま持っている（前の版から）。突き合わせるときに小文字にする。
+async function readTracking($: Engine): Promise<Tracking> {
+  const lower = (keys: readonly string[]) => keys.map(key => key.toLowerCase())
+  const branch = await read($, branchPr)
+  return {
+    mine: [...lower(await read($, created)), ...(await read($, touched)), ...(branch !== '' ? [branch] : [])],
+    agents: [...lower(await read($, childCreated)), ...(await read($, childTouched))],
+    children: await read($, children),
+  }
+}
+
+// 一覧の PR に、今出している PR を足す。一覧をまだ取っていなくても、今の PR の印と
+// 「Closes #12」は分かる。
+function withShown(items: readonly PrListItem[], snap: PrSnapshot): PrListItem[] {
+  if (snap.kind !== 'ok' || items.some(item => item.number === snap.pr.number)) return [...items]
+  const pr = snap.pr
+  return [
+    ...items,
+    {
+      number: pr.number,
+      title: pr.title,
+      url: pr.url,
+      head: pr.head,
+      author: '',
+      isDraft: pr.isDraft,
+      reviewDecision: pr.reviewDecision,
+      ci: ciSummary(pr.checks),
+      checks: countChecks(pr.checks),
+      sessions: sessionIds(pr.body),
+      closes: closingNumbers(pr.body),
+    },
+  ]
+}
+
+// 「担当」に出す issue / PR のうち、一覧に無いもの（閉じたもの・一覧に入りきらないもの）の
+// 名前と状態を取る。閉じたものと無いものは変わらないので、一度取ったら取り直さない。
+async function fetchRefs($: Engine, force: boolean) {
+  if (isFetchingRefs) return
+  isFetchingRefs = true
+  try {
+    const prState = await read($, list)
+    const prs = withShown(prState.kind === 'ok' ? prState.items : [], await read($, snapshot))
+    const issueState = await read($, issues)
+    const listed = new Set([
+      ...(prState.kind === 'ok' ? prState.items.map(item => urlKey(item.url)) : []),
+      ...(issueState.kind === 'ok' ? issueState.items.map(item => urlKey(item.url)) : []),
+    ])
+    const known = await read($, refInfo)
+    const found: Record<string, RefInfo> = {}
+    let fetched = 0
+    for (const key of new Set(groupsOf(await readTracking($), prs).flatMap(group => group.keys))) {
+      if (listed.has(key)) continue
+      const have = known[key]
+      if (have && !force && (have.kind === 'missing' || have.state !== 'OPEN')) continue
+      if (!have && (refTries.get(key) ?? 0) >= 3) continue
+      const ref = parseKey(key)
+      const [owner, name] = ref?.repo.split('/') ?? []
+      if (!ref || !owner || !name) continue
+      if (fetched++ >= REF_BATCH) break
+      try {
+        found[key] = await loadRef($, { owner, name }, ref.number)
+      } catch {
+        refTries.set(key, (refTries.get(key) ?? 0) + 1)
+      }
+    }
+    const changed = Object.keys(found).filter(key => JSON.stringify(known[key]) !== JSON.stringify(found[key]))
+    if (changed.length > 0) await update($, refInfo, now => ({ ...now, ...found }))
+  } catch {
+    // 名前が取れなくても、番号は出る。次の取り直しに任せる。
+  } finally {
+    isFetchingRefs = false
+  }
+}
+
+// タブごとに、そのタブが出すものを取る。
+async function fetchForTab($: Engine, current: PrTab, force: boolean) {
+  if (current === 'list') await fetchList($)
+  if (current === 'issues') {
+    // PR の一覧は、issue に「対応する PR」と印を出すのに使う。
+    await Promise.all([fetchIssues($), fetchList($)])
+    const chosen = await read($, issue)
+    if (chosen !== null) await fetchIssue($, chosen)
+  }
+  if (current === 'sessions') {
+    await Promise.all([fetchList($), (await read($, issueFilter)) === 'open' ? fetchIssues($) : undefined])
+    await fetchRefs($, force)
+  }
+  const snap = await read($, snapshot)
+  if (current === 'diff' && snap.kind === 'ok') await fetchFiles($, snap.pr, force)
+}
+
 async function refresh($: Engine, force = false) {
   if (isRefreshing) return
   isRefreshing = true
   try {
+    const repo = await currentRepo($)
+    const name = repo ? `${repo.owner}/${repo.name}`.toLowerCase() : ''
+    if ((await read($, repoName)) !== name) await update($, repoName, () => name)
     const next = await fetchSnapshot($)
     if (!sameButTime(await read($, snapshot), next)) await update($, snapshot, () => next)
-    const current = await read($, tab)
-    if (current === 'list') await fetchList($)
-    if (next.kind === 'ok' && current === 'diff') await fetchFiles($, next.pr, force)
+    // 今のブランチの PR は、このセッションが扱っているものに数える。取れなかったときは前のまま。
+    if ((await read($, selected)) === null && next.kind !== 'error' && next.kind !== 'loading') {
+      const key = next.kind === 'ok' ? urlKey(next.pr.url) : ''
+      if ((await read($, branchPr)) !== key) await update($, branchPr, () => key)
+    }
+    await fetchForTab($, await read($, tab), force)
   } catch {
     // 待たずに呼ぶ場所が多い。ここで投げると拾う相手がいないので、次の取り直しに任せる。
   } finally {
@@ -244,12 +437,44 @@ async function refresh($: Engine, force = false) {
 
 async function showTab($: Engine, to: PrTab) {
   await update($, tab, () => to)
-  if (to === 'list') {
-    await fetchList($)
-    return
-  }
-  const snap = await read($, snapshot)
-  if (to === 'diff' && snap.kind === 'ok') await fetchFiles($, snap.pr, false)
+  await fetchForTab($, to, false)
+}
+
+// null は issue の一覧に戻る。
+async function chooseIssue($: Engine, number: number | null) {
+  await update($, issue, () => number)
+  await update($, tab, () => 'issues' as PrTab)
+  if (number !== null) await fetchIssue($, number)
+}
+
+async function showIssues($: Engine, filter: IssueFilter) {
+  await update($, issueFilter, () => filter)
+  await fetchIssues($)
+}
+
+// プロンプトや道具の呼び出しが名指しした issue / PR を覚える。増えたら true。
+// 状態の名前は、検証が読めるようにその場に書く（引数で渡さない）。
+const merged = (keys: string[]) => (now: string[]) => [...now, ...keys.filter(key => !now.includes(key))]
+
+async function noteMine($: Engine, keys: string[]) {
+  const now = await read($, touched)
+  if (keys.every(key => now.includes(key))) return false
+  await update($, touched, merged(keys))
+  return true
+}
+
+async function noteChild($: Engine, keys: string[]) {
+  const now = await read($, childTouched)
+  if (keys.every(key => now.includes(key))) return false
+  await update($, childTouched, merged(keys))
+  return true
+}
+
+// リポジトリの書かれていない番号（#12）は、今のリポジトリのものとして読む。
+async function keysOf($: Engine, seen: { refs: { repo: string; number: number }[]; numbers: number[] }) {
+  if (seen.refs.length === 0 && seen.numbers.length === 0) return []
+  const repo = seen.numbers.length > 0 ? await currentRepo($) : null
+  return touchedKeys(seen, repo ? `${repo.owner}/${repo.name}` : '')
 }
 
 async function choose($: Engine, number: number | null) {
@@ -269,6 +494,8 @@ async function reset($: Engine) {
   await update($, isTreeHidden, () => false)
   await update($, focused, () => null)
   await update($, selected, () => null)
+  await update($, issue, () => null)
+  await update($, issueFilter, () => 'open' as IssueFilter)
   await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
   await refresh($, true)
 }
@@ -321,10 +548,14 @@ const FILE_MARK: Record<string, { mark: string; color: string }> = {
 }
 const MODIFIED_MARK = { mark: '●', color: 'warning' }
 
-const TABS: PrTab[] = ['list', 'summary', 'body', 'diff']
+const TABS: PrTab[] = ['list', 'issues', 'sessions', 'summary', 'body', 'diff']
 
+// list は PR の一覧、issues は issue の一覧、sessions はこのセッションと子セッションが扱っているもの。
+// 概要・説明・差分は、上に出している PR のもの。
 const TAB_LABEL: Record<PrTab, string> = {
-  list: '一覧',
+  list: 'PR',
+  issues: 'Issue',
+  sessions: '担当',
   summary: '概要',
   body: '説明',
   diff: '差分',
@@ -377,40 +608,77 @@ export const register: Register = on => {
     return { text: 'PR のペインを開きました。' }
   })
 
-  // push や PR の作成のすぐあとは、30 秒を待たずに取り直す。PR を作ったら、このセッションで作ったものとして覚える。
+  // プロンプトが名指しした issue / PR（URL か #12）を、このセッションが扱っているものに数える。
+  // 見ているだけで、プロンプトはそのまま通す。スラッシュコマンドの行は読まない。
+  on('prompt.submit', async ($, e, next) => {
+    if (!e.command) {
+      void keysOf($, textRefs(e.text))
+        .then(keys => noteMine($, keys))
+        .then(isNew => (isNew ? refresh($) : undefined))
+        .catch(() => undefined)
+    }
+
+    return next(e)
+  })
+
+  // push や PR の作成のすぐあとは、30 秒を待たずに取り直す。道具の呼び出しが名指しした issue / PR を、
+  // このセッション（サブエージェントの中なら子セッション）が扱っているものとして覚える。
   // { tool: 'Bash' } で絞ると、MCP の道具が多い環境で型が深くなりすぎて tsc が止まる。
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     // ここから下は見ているだけ。何が投げても、道具の結果はそのまま返す。
     try {
-      const command = e.tool === 'Bash' ? (e as { command?: unknown }).command : undefined
+      const input = e as unknown as Record<string, unknown>
+      const command = e.tool === 'Bash' ? input.command : undefined
       const isBashCreate = typeof command === 'string' && /\bgh\s+pr\s+create\b/.test(command)
       const isMcpCreate = /create_pull_request$/.test(e.tool)
-      if ((isBashCreate || isMcpCreate) && 'result' in ran) {
-        const answer = ran as { text?: string; result?: unknown }
-        const text = `${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`
+      const answer = 'result' in ran ? (ran as { text?: string; result?: unknown }) : null
+      const text = answer ? `${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}` : ''
+      // サブエージェントの道具の呼び出しには agentId が付く。
+      const isInAgent = typeof input.agentId === 'string' && input.agentId !== ''
+      let isNew = false
+
+      if ((isBashCreate || isMcpCreate) && answer) {
         const keys = createdPrs(text).map(f => `${f.repo}#${f.number}`)
         if (keys.length > 0) {
-          // サブエージェントの道具の呼び出しには agentId が付く。
-          const agentId = (e as { agentId?: unknown }).agentId
-          const add = (now: string[]) => [...now, ...keys.filter(k => !now.includes(k))]
-          if (typeof agentId === 'string' && agentId !== '') await update($, childCreated, add)
-          else await update($, created, add)
+          if (isInAgent) await update($, childCreated, merged(keys))
+          else await update($, created, merged(keys))
         }
       }
-      // 子セッションを作ったら、その ID と push 先のブランチを覚える。子の PR の本文には
-      // https://claude.ai/code/session_… が入るので、一覧ではそれで見分ける。
-      if (/(^|__)create_session$/.test(e.tool) && 'result' in ran) {
-        const answer = ran as { text?: string; result?: unknown }
-        const id = sessionIds(`${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`)[0]
-        const branch = (e as { outcome_branch?: unknown }).outcome_branch
+      if (answer) {
+        const keys = await keysOf($, toolRefs(e.tool, input, text))
+        isNew = isInAgent ? await noteChild($, keys) : await noteMine($, keys)
+        // サブエージェントに頼んだ文が名指しした issue / PR は、子セッションが扱っているものに数える。
+        if (e.tool === 'Agent' && typeof input.prompt === 'string') {
+          isNew = (await noteChild($, await keysOf($, textRefs(input.prompt)))) || isNew
+        }
+      }
+      // 子セッションを作ったら、その ID・push 先のブランチ・頼んだ文が名指しした issue / PR を覚える。
+      // 子の PR の本文には https://claude.ai/code/session_… が入るので、一覧ではそれで見分ける。
+      if (/(^|__)create_session$/.test(e.tool) && answer) {
+        const id = sessionIds(text)[0]
+        const branch = typeof input.outcome_branch === 'string' ? input.outcome_branch : ''
+        const title = typeof input.title === 'string' ? input.title : ''
+        const refs = typeof input.prompt === 'string' ? await keysOf($, textRefs(input.prompt)) : []
         if (id) {
+          await update($, children, now => (now.some(c => c.id === id) ? now : [...now, { id, branch, title, refs }]))
+          isNew = true
+        }
+      }
+      // あとから子セッションに送った文も読む。
+      if (/(^|__)send_message$/.test(e.tool) && answer && typeof input.message === 'string') {
+        const id = sessionIds(String(input.session_id ?? ''))[0]
+        const refs = await keysOf($, textRefs(input.message))
+        const child = (await read($, children)).find(c => c.id === id)
+        if (child && refs.some(key => !(child.refs ?? []).includes(key))) {
           await update($, children, now =>
-            now.some(c => c.id === id) ? now : [...now, { id, branch: typeof branch === 'string' ? branch : '' }],
+            now.map(c => (c.id === id ? { ...c, refs: [...new Set([...(c.refs ?? []), ...refs])] } : c)),
           )
+          isNew = true
         }
       }
       if (
+        isNew ||
         isMcpCreate ||
         (typeof command === 'string' && /\bgit\s+push\b|\bgh\s+pr\b|\bgit\s+(checkout|switch)\b/.test(command))
       ) {
@@ -443,20 +711,41 @@ export const register: Register = on => {
       const snap = await read($, snapshot)
       const current = await read($, tab)
       const chosen = await read($, selected)
-      const madeHere = new Set(await read($, created))
-      const madeByChild = new Set(await read($, childCreated))
-      const kids = await read($, children)
-      const childIds = new Set(kids.map(c => c.id))
-      const childBranches = new Set(kids.map(c => c.branch).filter(b => b !== ''))
-        // 道具の呼び出しで見た作成を先に信じる。本文のセッションの URL は、子セッションを見分ける
-      // ためだけに使う（環境は読まない。読めない・答えないエンジンでペインを止めないため）。
-      const originOf = (url: string, head: string, sessions: readonly string[]): Origin => {
-        const key = prKey(url)
-        if (madeHere.has(key)) return 'mine'
-        if (madeByChild.has(key)) return 'child'
-        if (sessions.some(id => childIds.has(id)) || childBranches.has(head)) return 'child'
-        return 'other'
+      // 道具の呼び出しとプロンプトで見たものを信じる。本文のセッションの URL は、子セッションを
+      // 見分けるためだけに使う（環境は読まない。読めない・答えないエンジンでペインを止めないため）。
+      const prState = await read($, list)
+      const prItems = withShown(prState.kind === 'ok' ? prState.items : [], snap)
+      const groups: Group[] = groupsOf(await readTracking($), prItems)
+      const markFor = (url: string): Mark => markOf(urlKey(url), groups)
+      const badge = (mark: Mark) => {
+        if (mark === 'other') return ''
+        const { mark: sign, color } = MARK[mark]
+        return <Text color={color}>{sign} </Text>
       }
+      // 見出しの下に出す 1 行。
+      const markLine = (mark: Mark, what: string) => {
+        if (mark === 'other') return null
+        const { mark: sign, color, label } = MARK[mark]
+        return (
+          <Text color={color}>
+            {sign} {label}が扱っている {what}
+          </Text>
+        )
+      }
+      const divider = (label: string) => (
+        <Box marginTop={1}>
+          <Text dimColor>── {label} ──</Text>
+        </Box>
+      )
+      // その issue を閉じると書いている、開いている PR。
+      const prsFor = (issueUrl: string) => {
+        const key = urlKey(issueUrl)
+        return prItems.filter(pr => {
+          const at = parseKey(urlKey(pr.url))
+          return at !== null && (pr.closes ?? []).some(n => `${at.repo}#${n}` === key)
+        })
+      }
+
       const refreshButton = (
         <Button key="refresh" plain onPress={() => refresh($, true)}>
           更新
@@ -486,16 +775,7 @@ export const register: Register = on => {
               <Link href={snap.pr.url}>
                 #{snap.pr.number} {snap.pr.title}
               </Link>
-              {(() => {
-                const origin = originOf(snap.pr.url, snap.pr.head, sessionIds(snap.pr.body))
-                if (origin === 'other') return null
-                const { mark, color, label } = ORIGIN_MARK[origin]
-                return (
-                  <Text color={color}>
-                    {mark} {label}で作った PR
-                  </Text>
-                )
-              })()}
+              {markLine(markFor(snap.pr.url), 'PR')}
             </Box>
           )
         }
@@ -531,7 +811,7 @@ export const register: Register = on => {
       }
 
       const prList = async (): Promise<JSX.Element> => {
-        const state = await read($, list)
+        const state = prState
         if (state.kind === 'idle' || state.kind === 'loading') {
           return <Text dimColor>PR の一覧を取得しています…</Text>
         }
@@ -547,34 +827,29 @@ export const register: Register = on => {
         }
         if (state.items.length === 0) return <Text dimColor>開いている PR はありません。</Text>
         const shownNumber = snap.kind === 'ok' ? snap.pr.number : null
-        // このセッション、子セッションで作った PR の順に先に並べる。中の順は GitHub の返した順
+        // このセッション、子セッションが扱っている PR の順に先に並べる。中の順は GitHub の返した順
         // （新しい順）のまま。
-        const origins = new Map(state.items.map(item => [item.number, originOf(item.url, item.head, item.sessions)]))
-        const mine = state.items.filter(item => origins.get(item.number) === 'mine')
-        const fromChildren = state.items.filter(item => origins.get(item.number) === 'child')
-        const others = state.items.filter(item => origins.get(item.number) === 'other')
+        const marks = new Map(state.items.map(item => [item.number, markFor(item.url)]))
+        const mine = state.items.filter(item => marks.get(item.number) === 'mine')
+        const fromChildren = state.items.filter(item => marks.get(item.number) === 'child')
+        const others = state.items.filter(item => marks.get(item.number) === 'other')
         const counts = [
-          mine.length > 0 ? `★ このセッションで作った ${mine.length} 件` : '',
-          fromChildren.length > 0 ? `◆ 子セッションで作った ${fromChildren.length} 件` : '',
+          mine.length > 0 ? `★ このセッション ${mine.length} 件` : '',
+          fromChildren.length > 0 ? `◆ 子セッション ${fromChildren.length} 件` : '',
         ].filter(Boolean)
-        const divider = (label: string) => (
-          <Box marginTop={1}>
-            <Text dimColor>── {label} ──</Text>
-          </Box>
-        )
         // 1 件は 2 行。上は横並びの Box で、押せるのは番号と題だけにする。今出している PR の ●、
         // ★ ◆、CI の印は、ボタンの外の Text に置く（アプリはボタンの中の Text に色を付けない）。
         // 2 行とも一覧の列にじかに並べ、印の Text を 4 段目までに収める。
         // CI の印は、チェックをまとめた結果（1 つでも失敗なら ✗、走っていれば …、全部通れば ✓）。
         // チェックの無い PR には印を出さない。下の行に、結果ごとの数を出す。
-        const row = (item: (typeof state.items)[number], origin: Origin) => {
+        const row = (item: (typeof state.items)[number], mark: Mark) => {
           const ci = CHECK_MARK[item.ci]
           const review = REVIEW_LABEL[item.reviewDecision]
           const { success, failure, pending } = item.checks
           return [
             <Box flexDirection="row" gap={1} marginTop={1}>
               {item.number === shownNumber && <Text>●</Text>}
-              {origin !== 'other' && <Text color={ORIGIN_MARK[origin].color}>{ORIGIN_MARK[origin].mark}</Text>}
+              {mark !== 'other' && <Text color={MARK[mark].color}>{MARK[mark].mark}</Text>}
               {item.ci !== 'none' && <Text color={ci.color}>{ci.mark}</Text>}
               <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
                 #{item.number} {item.title}
@@ -596,9 +871,9 @@ export const register: Register = on => {
               {counts.length > 0 ? `（${counts.join('・')}）` : ''}。押すとその PR を開く
             </Text>
             {state.isCut && <Text color="warning">多すぎるため、一部だけ出しています。</Text>}
-            {mine.length > 0 && divider('★ このセッションで作った PR')}
+            {mine.length > 0 && divider('★ このセッションが扱っている PR')}
             {mine.flatMap(item => row(item, 'mine'))}
-            {fromChildren.length > 0 && divider('◆ 子セッションで作った PR')}
+            {fromChildren.length > 0 && divider('◆ 子セッションが扱っている PR')}
             {fromChildren.flatMap(item => row(item, 'child'))}
             {counts.length > 0 && others.length > 0 && divider('ほかの PR')}
             {others.flatMap(item => row(item, 'other'))}
@@ -912,8 +1187,266 @@ export const register: Register = on => {
         ]
       }
 
+      const dateText = (iso: string) => iso.slice(0, 10)
+
+      const issueRow = (item: IssueItem, mark: Mark) => {
+        const linked = prsFor(item.url)
+        const facts = [
+          item.labels.join(', '),
+          item.author,
+          item.assignees.length > 0 ? `担当 ${item.assignees.join(', ')}` : '',
+          item.comments > 0 ? `コメント ${item.comments}` : '',
+          linked.length > 0 ? `PR ${linked.map(pr => `#${pr.number}`).join(' ')} が対応` : '',
+        ].filter(Boolean)
+        return (
+          <Box flexDirection="column" marginTop={1}>
+            <Button key={`issue:${item.number}`} plain onPress={() => chooseIssue($, item.number)}>
+              {badge(mark)}#{item.number} {item.title}
+            </Button>
+            {facts.length > 0 && (
+              <Text dimColor wrap="truncate-end">
+                {facts.join(' · ')}
+              </Text>
+            )}
+          </Box>
+        )
+      }
+
+      const issueList = async (): Promise<JSX.Element> => {
+        const filter = await read($, issueFilter)
+        const state = await read($, issues)
+        const word = filter === 'open' ? '開いている' : '閉じた'
+        const filterButton = (to: IssueFilter, label: string) => (
+          <Button key={`issues-${to}`} plain dimColor={filter !== to} onPress={() => showIssues($, to)}>
+            {filter === to ? `[${label}]` : label}
+          </Button>
+        )
+        const filters = (
+          <Box flexDirection="row" gap={2}>
+            {filterButton('open', '開いている')}
+            {filterButton('closed', '閉じた')}
+          </Box>
+        )
+        if (state.kind === 'error') {
+          return (
+            <Box flexDirection="column">
+              {filters}
+              <Text color="error">issue の一覧を取得できませんでした</Text>
+              <Text dimColor wrap="wrap">
+                {state.message}
+              </Text>
+            </Box>
+          )
+        }
+        if (state.kind !== 'ok' || state.filter !== filter) {
+          return (
+            <Box flexDirection="column">
+              {filters}
+              <Text dimColor>issue の一覧を取得しています…</Text>
+            </Box>
+          )
+        }
+        if (state.items.length === 0) {
+          return (
+            <Box flexDirection="column">
+              {filters}
+              <Text dimColor>{word} issue はありません。</Text>
+            </Box>
+          )
+        }
+        // PR の一覧と同じく、このセッション、子セッションが扱っている issue の順に先に並べる。
+        const marks = new Map(state.items.map(item => [item.number, markFor(item.url)]))
+        const mine = state.items.filter(item => marks.get(item.number) === 'mine')
+        const fromChildren = state.items.filter(item => marks.get(item.number) === 'child')
+        const others = state.items.filter(item => marks.get(item.number) === 'other')
+        const counts = [
+          mine.length > 0 ? `★ このセッション ${mine.length} 件` : '',
+          fromChildren.length > 0 ? `◆ 子セッション ${fromChildren.length} 件` : '',
+        ].filter(Boolean)
+        return (
+          <Box flexDirection="column">
+            {filters}
+            <Text dimColor>
+              {word} issue {state.items.length} 件
+              {counts.length > 0 ? `（${counts.join('・')}）` : ''}。押すとその issue を開く
+            </Text>
+            {state.isCut && <Text color="warning">多すぎるため、新しいほうの一部だけ出しています。</Text>}
+            {mine.length > 0 && divider('★ このセッションが扱っている issue')}
+            {mine.map(item => issueRow(item, 'mine'))}
+            {fromChildren.length > 0 && divider('◆ 子セッションが扱っている issue')}
+            {fromChildren.map(item => issueRow(item, 'child'))}
+            {counts.length > 0 && others.length > 0 && divider('ほかの issue')}
+            {others.map(item => issueRow(item, 'other'))}
+          </Box>
+        )
+      }
+
+      // 選んだ issue。差分と同じく、いちばん外の列にじかに並べる（本文とコメントを浅く保つ）。
+      const issueView = async (number: number): Promise<Shown> => {
+        const state = await read($, issueDetail)
+        const back = (
+          <Box marginTop={1}>
+            <Button key="back-issues" plain dimColor onPress={() => chooseIssue($, null)}>
+              ← issue の一覧に戻る
+            </Button>
+          </Box>
+        )
+        if (state.kind === 'error' && state.number === number) {
+          return [
+            back,
+            <Text color="error">issue #{number} を取得できませんでした</Text>,
+            <Text dimColor wrap="wrap">
+              {state.message}
+            </Text>,
+          ]
+        }
+        if (state.kind !== 'ok' || state.number !== number) {
+          return [back, <Text dimColor>issue #{number} を取得しています…</Text>]
+        }
+        const { issue: one, comments } = state
+        const text = stripComments(one.body)
+        const total = Math.max(one.comments, comments.length)
+        return [
+          back,
+          <Link href={one.url}>
+            #{one.number} {one.title}
+          </Link>,
+          <Box flexDirection="row" gap={1}>
+            <Text bold color={one.state === 'OPEN' ? 'success' : 'merged'}>
+              {one.state === 'OPEN' ? 'Open' : 'Closed'}
+            </Text>
+            <Text dimColor>{[one.author, dateText(one.createdAt)].filter(Boolean).join(' · ')}</Text>
+          </Box>,
+          markLine(markFor(one.url), 'issue') ?? false,
+          one.labels.length > 0 && (
+            <Text dimColor wrap="wrap">
+              ラベル: {one.labels.join(', ')}
+            </Text>
+          ),
+          one.assignees.length > 0 && (
+            <Text dimColor wrap="wrap">
+              担当: {one.assignees.join(', ')}
+            </Text>
+          ),
+          ...prsFor(one.url).map(pr => (
+            <Button key={`issue-pr:${pr.number}`} plain onPress={() => choose($, pr.number)}>
+              → 対応する PR #{pr.number} {pr.title}
+            </Button>
+          )),
+          <Box flexDirection="column" marginTop={1}>
+            {text === '' ? <Text dimColor>説明はありません。</Text> : <Markdown text={text} />}
+          </Box>,
+          <Box marginTop={1}>
+            <Text bold>コメント {total} 件</Text>
+          </Box>,
+          total > comments.length && (
+            <Text dimColor>
+              新しいほうの {comments.length} 件（{COMMENT_LIMIT} 件まで）。ほかは GitHub で。
+            </Text>
+          ),
+          ...comments.flatMap(comment => [
+            <Box marginTop={1}>
+              <Text dimColor>{[comment.author, dateText(comment.createdAt)].filter(Boolean).join(' · ')}</Text>
+            </Box>,
+            comment.body.trim() === '' ? <Text dimColor>（本文なし）</Text> : <Markdown text={comment.body} />,
+          ]),
+        ]
+      }
+
+      // このセッションと子セッションが扱っている issue / PR を、まとまりごとに出す。
+      const sessionsTab = async (): Promise<JSX.Element> => {
+        type Known = { title: string; url: string; isPr: boolean; state: 'OPEN' | 'CLOSED' | 'MERGED' }
+        const repo = await read($, repoName)
+        const infos = await read($, refInfo)
+        const issueState = await read($, issues)
+        const detail = await read($, issueDetail)
+        // 名前と状態は、新しく取ったものを後から重ねる。
+        const known = new Map<string, Known>()
+        for (const [key, info] of Object.entries(infos)) if (info.kind === 'ok') known.set(key, info)
+        if (detail.kind === 'ok') {
+          const { title, url, state } = detail.issue
+          known.set(urlKey(url), { title, url, isPr: false, state })
+        }
+        if (issueState.kind === 'ok') {
+          for (const { title, url, state } of issueState.items) known.set(urlKey(url), { title, url, isPr: false, state })
+        }
+        for (const { title, url } of prItems) known.set(urlKey(url), { title, url, isPr: true, state: 'OPEN' })
+        if (snap.kind === 'ok') {
+          const { title, url, state } = snap.pr
+          known.set(urlKey(url), { title, url, isPr: true, state })
+        }
+        const STATE_NOTE: Record<Known['state'], string> = { OPEN: '', CLOSED: ' · Closed', MERGED: ' · Merged' }
+
+        const item = (group: string, key: string): JSX.Element | null => {
+          const at = parseKey(key)
+          if (!at) return null
+          const info = known.get(key)
+          const isHere = at.repo === repo
+          const name = isHere ? `#${at.number}` : `${at.repo}#${at.number}`
+          if (!info) {
+            // 今のリポジトリに無い番号は、#12 と書いただけの別のもの。出さない。
+            if (isHere && infos[key]?.kind === 'missing') return null
+            return <Link href={`https://github.com/${at.repo}/issues/${at.number}`}>{name}</Link>
+          }
+          const label = `${info.isPr ? 'PR' : 'Issue'} ${name} ${info.title}${STATE_NOTE[info.state]}`
+          if (!isHere) return <Link href={info.url}>{label}</Link>
+          return (
+            <Button
+              key={`ref:${group}:${key}`}
+              plain
+              onPress={() => (info.isPr ? choose($, at.number) : chooseIssue($, at.number))}
+            >
+              {label}
+            </Button>
+          )
+        }
+
+        const out: JSX.Element[] = []
+        for (const group of groups) {
+          const id = group.kind === 'child' ? (group.child?.id ?? '') : group.kind
+          const rows = group.keys.map(key => item(id, key)).filter((row): row is JSX.Element => row !== null)
+          if (group.kind === 'mine') {
+            out.push(<Text color={MARK.mine.color}>★ このセッション（{rows.length} 件）</Text>)
+            if (rows.length === 0) {
+              out.push(
+                <Text dimColor wrap="wrap">
+                  まだありません。issue や PR を番号か URL で名指しして読む・書く・作る・頼むと、ここに出ます。
+                </Text>,
+              )
+            }
+          } else if (group.kind === 'agents') {
+            if (rows.length === 0) continue
+            out.push(
+              <Box marginTop={1}>
+                <Text color={MARK.child.color}>◆ サブエージェント（{rows.length} 件）</Text>
+              </Box>,
+            )
+          } else {
+            const child = group.child
+            if (!child) continue
+            out.push(
+              <Box flexDirection="column" marginTop={1}>
+                <Text color={MARK.child.color}>
+                  ◆ 子セッション {child.title || child.id.slice(0, 8)}（{rows.length} 件）
+                </Text>
+                <Link href={`https://claude.ai/code/session_${child.id}`}>セッションを開く</Link>
+                {child.branch !== '' && <Text dimColor>ブランチ {child.branch}</Text>}
+              </Box>,
+            )
+            if (rows.length === 0) out.push(<Text dimColor>まだありません。PR ができると、ここに出ます。</Text>)
+          }
+          out.push(...rows)
+        }
+        return <Box flexDirection="column">{out}</Box>
+      }
+
       const content = async (): Promise<Shown> => {
         if (current === 'list') return prList()
+        if (current === 'issues') {
+          const chosenIssue = await read($, issue)
+          return chosenIssue === null ? issueList() : issueView(chosenIssue)
+        }
+        if (current === 'sessions') return sessionsTab()
         if (snap.kind !== 'ok') return missing()
         if (current === 'summary') return summary(snap.pr)
         if (current === 'body') return body(snap.pr)

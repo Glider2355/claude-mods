@@ -29,7 +29,7 @@ export type PrSnapshot =
   | { kind: 'error'; message: string; fetchedAt: number }
   | { kind: 'ok'; pr: PrInfo; fetchedAt: number }
 
-export type PrTab = 'list' | 'summary' | 'body' | 'diff'
+export type PrTab = 'list' | 'issues' | 'sessions' | 'summary' | 'body' | 'diff'
 
 export type PrFile = {
   path: string
@@ -66,10 +66,52 @@ export type PrListItem = {
   checks: PrCheckCounts
   // 本文に書かれた Claude Code のセッションの ID（session_ を除いた形）。
   sessions: string[]
+  // 本文の「Closes #12」の番号。前の版が残した一覧には無い。
+  closes?: number[]
 }
 
 // このセッションが create_session で作った子セッション。branch は outcome_branch（無ければ ''）。
-export type ChildSession = { id: string; branch: string }
+// title は付けた名前、refs は頼んだ文（作るときのプロンプトと、あとから送った文）が名指しした
+// issue / PR（"owner/repo#番号"）。前の版が残した値には無い。
+export type ChildSession = { id: string; branch: string; title?: string; refs?: string[] }
+
+export type IssueState = 'OPEN' | 'CLOSED'
+
+export type IssueItem = {
+  number: number
+  title: string
+  url: string
+  state: IssueState
+  author: string
+  labels: string[]
+  assignees: string[]
+  comments: number
+  updatedAt: string
+}
+
+export type IssueFilter = 'open' | 'closed'
+
+export type IssueList =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string; fetchedAt: number }
+  | { kind: 'ok'; filter: IssueFilter; items: IssueItem[]; isCut: boolean; fetchedAt: number }
+
+export type IssueInfo = IssueItem & { body: string; createdAt: string }
+
+export type IssueComment = { author: string; createdAt: string; url: string; body: string }
+
+export type IssueDetail =
+  | { kind: 'idle' }
+  | { kind: 'loading'; number: number }
+  | { kind: 'error'; number: number; message: string; fetchedAt: number }
+  | { kind: 'ok'; number: number; issue: IssueInfo; comments: IssueComment[]; fetchedAt: number }
+
+// 番号で名指しされた issue / PR の、名前と状態。「担当」で一覧に無いもの（閉じたもの）を出すのに使う。
+// missing は GitHub に無いか、このセッションからは読めないもの。
+export type RefInfo =
+  | { kind: 'ok'; title: string; url: string; isPr: boolean; state: 'OPEN' | 'CLOSED' | 'MERGED' }
+  | { kind: 'missing' }
 
 export type PrList =
   | { kind: 'idle' }
@@ -103,6 +145,20 @@ declare module 'claude-code' {
       // このセッションのサブエージェントが作った PR。"owner/repo#番号" で持つ。
       childCreated: Shaped<string[]>
       children: Shaped<ChildSession[]>
+      // このセッションが名指しした（読んだ・書いた・頼まれた）issue / PR。"owner/repo#番号"。
+      touched: Shaped<string[]>
+      // サブエージェントが名指しした、またはサブエージェントに頼んだ issue / PR。
+      childTouched: Shaped<string[]>
+      // 今のブランチの PR（"owner/repo#番号"）。無ければ ''。
+      branchPr: Shaped<string>
+      // 今のリポジトリ（小文字の "owner/repo"）。分からなければ ''。
+      repo: Shaped<string>
+      issues: Shaped<IssueList>
+      issueFilter: Shaped<IssueFilter>
+      // 一覧で選んだ issue の番号。null は一覧。
+      issue: Shaped<number | null>
+      issueDetail: Shaped<IssueDetail>
+      refInfo: Shaped<Record<string, RefInfo>>
     }
   }
 }

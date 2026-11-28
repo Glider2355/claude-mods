@@ -401,13 +401,14 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
   // MCP の一覧には CI が無いので、PR ごとにチェックを取って印を付ける。
-  expect((await listRows(ui)).map(rowText)).toEqual(['● ✓ #42 チャプターの一覧を直す'])
+  // 今のブランチの PR なので、● と ★ も付く。
+  expect((await listRows(ui)).map(rowText)).toEqual(['● ★ ✓ #42 チャプターの一覧を直す'])
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · CI 1✓ 0✗ 0…$/ })).toBeDefined()
   expect(calls).toContain('pull_request_read:get_files')
   await ui.unmount()
 })
 
-test('このセッションで gh pr create した PR は、一覧の先頭に ★ を付けて出し、概要にも出す', async ($, on) => {
+test('このセッションで gh pr create した PR と今のブランチの PR は、一覧の先頭に ★ を付けて出し、概要にも出す', async ($, on) => {
   engine(on, argv => {
     if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
     if (argv[2] === 'list') return ran(0, LIST_JSON)
@@ -426,21 +427,22 @@ test('このセッションで gh pr create した PR は、一覧の先頭に �
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
-  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
+  // 作った #7 と、今のブランチ（fix/chapters）の #42 が、このセッションが扱っている PR。
+  expect(await ui.find({ type: 'Text', text: /★ このセッション 2 件/ })).toBeDefined()
   const rows = await listRows(ui)
   // ★ と CI の印は色の付いた Text でボタンの外に置く（アプリはボタンの中の Text に色を付けない）。
   // 今出している PR（#42）には ● が付く。チェックの無い PR（#7）には CI の印を出さない。
-  expect(rows.map(rowText)).toEqual(['★ #7 別の PR', '● ✗ #42 チャプターの一覧を直す'])
+  expect(rows.map(rowText)).toEqual(['● ★ ✗ #42 チャプターの一覧を直す', '★ #7 別の PR'])
   expect(rows.map(row => row.map(one => [one.type, one.props?.color ?? null]))).toEqual([
+    [['Text', null], ['Text', 'claude'], ['Text', 'error'], ['Button', null]],
     [['Text', 'claude'], ['Button', null]],
-    [['Text', null], ['Text', 'error'], ['Button', null]],
   ])
   // 下の行に、チェックの結果ごとの数を出す。
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · 承認済み · CI 0✓ 1✗ 0…$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Draft · bob · feat\/other$/ })).toBeDefined()
 
   await ui.press({ key: 'pr:7' })
-  expect(await ui.find({ type: 'Text', text: /このセッションで作った PR/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /★ このセッションが扱っている PR/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -471,8 +473,8 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters/ })).toBeDefined()
   // REST の一覧にも CI が無い。head のコミットのチェックを取って、失敗の ✗ を赤で出す。
   const rows = await listRows(ui)
-  expect(rows.map(rowText)).toEqual(['● ✗ #42 チャプターの一覧を直す'])
-  expect(rows[0]?.map(one => one.props?.color ?? null)).toEqual([null, 'error', null])
+  expect(rows.map(rowText)).toEqual(['● ★ ✗ #42 チャプターの一覧を直す'])
+  expect(rows[0]?.map(one => one.props?.color ?? null)).toEqual([null, 'claude', 'error', null])
   expect(await ui.find({ type: 'Text', text: /CI 0✓ 1✗ 0…$/ })).toBeDefined()
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
@@ -517,18 +519,18 @@ test('子セッション（サブエージェントか create_session で作っ�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
-  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った 3 件/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッション 3 件/ })).toBeDefined()
   const rows = await listRows(ui)
   const buttons = rows.map(rowText)
   expect(buttons.slice(0, 3).every(text => text.startsWith('◆ '))).toBe(true)
   expect(rows.slice(0, 3).every(row => row[0]?.type === 'Text' && row[0].props?.color === 'suggestion')).toBe(true)
   expect(buttons.slice(0, 3).join(' ')).toMatch(/#10.*#9.*#8/)
-  // 本文に親のセッションの URL があるだけの PR は、作るところを見ていないので印を付けない。
+  // 本文に親のセッションの URL があるだけの PR は、扱うところを見ていないので印を付けない。
   expect(buttons.slice(3).join(' ')).toMatch(/#11.*#7/)
   expect(buttons.slice(3).join(' ')).not.toMatch(/[★◆]/)
 
   await ui.press({ key: 'pr:9' })
-  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った PR/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッションが扱っている PR/ })).toBeDefined()
   await ui.unmount()
 })
 
