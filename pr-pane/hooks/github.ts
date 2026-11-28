@@ -75,11 +75,22 @@ const UNUSABLE =
 
 type Ran = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean }
 
+// git と gh を動かすフォルダ。'' はセッションの作業フォルダそのもの。リポジトリを 2 つ以上載せた
+// クラウドのセッションは、それらを収めたフォルダ（git のリポジトリではない）で始まるので、
+// 中のリポジトリのフォルダを選んでここに入れる。選ぶのは register.tsx（選んだものは状態に持つ）。
+let workDir = ''
+
+export function setWorkDir(dir: string) {
+  workDir = dir
+}
+
+const inDir = () => (workDir === '' ? {} : { cwd: workDir })
+
 async function runGh($: Engine, args: string[], timeoutMs = 20_000): Promise<Ran> {
   let lastError: unknown
   for (const gh of GH_CANDIDATES) {
     try {
-      return await $.process.run([gh, ...args], { timeoutMs })
+      return await $.process.run([gh, ...args], { timeoutMs, ...inDir() })
     } catch (error) {
       lastError = error
     }
@@ -94,9 +105,9 @@ function ghFailure(ran: Ran) {
   return UNUSABLE.test(ran.stderr) ? new Unusable(message) : new Error(message)
 }
 
-async function git($: Engine, args: string[]) {
+async function git($: Engine, args: string[], dir = workDir) {
   return $.process
-    .run(['git', ...args], { timeoutMs: 10_000 })
+    .run(['git', ...args], { timeoutMs: 10_000, ...(dir === '' ? {} : { cwd: dir }) })
     .then((r: { exitCode: number; stdout: string }) => (r.exitCode === 0 ? r.stdout.trim() : ''))
     .catch(() => '')
 }
@@ -117,6 +128,41 @@ export function parseRemote(url: string): Repo | null {
 
 export async function currentRepo($: Engine) {
   return parseRemote(await git($, ['remote', 'get-url', 'origin']))
+}
+
+// 作業フォルダの中の、1 つのリポジトリ。dir は作業フォルダからの道（'' は作業フォルダそのもの）、
+// repo は "owner/name"（作業フォルダそのもののときは調べないので ''）。
+export type RepoDir = { dir: string; repo: string }
+
+const REPO_DIR_LIMIT = 20
+
+// 作業フォルダがリポジトリならそれだけ。違えば、すぐ下のフォルダのうち GitHub のリポジトリを並べる。
+export async function repoDirs($: Engine): Promise<RepoDir[]> {
+  if ((await git($, ['rev-parse', '--is-inside-work-tree'], '')) !== '') return [{ dir: '', repo: '' }]
+  const entries = await $.fs.list().catch(() => [])
+  const found: RepoDir[] = []
+  for (const entry of entries) {
+    if (found.length >= REPO_DIR_LIMIT) break
+    if (entry.kind !== 'dir' || entry.name.startsWith('.')) continue
+    const repo = parseRemote(await git($, ['remote', 'get-url', 'origin'], entry.name))
+    if (repo) found.push({ dir: entry.name, repo: `${repo.owner}/${repo.name}` })
+  }
+  return found.sort((a, b) => (a.dir < b.dir ? -1 : a.dir > b.dir ? 1 : 0))
+}
+
+// いちばん新しいコミットのあるリポジトリのフォルダ。どれを出すかを選んでいないときに使う
+// （手を入れているリポジトリが、たいていいちばん新しい）。
+export async function newestDir($: Engine, dirs: readonly RepoDir[]): Promise<string> {
+  let best = dirs[0]?.dir ?? ''
+  let bestAt = -1
+  for (const one of dirs) {
+    const at = Number(await git($, ['log', '-1', '--format=%ct'], one.dir))
+    if (Number.isFinite(at) && at > bestAt) {
+      best = one.dir
+      bestAt = at
+    }
+  }
+  return best
 }
 
 const repoArgs = (repo: Repo | null) => (repo ? ['-R', `${repo.owner}/${repo.name}`] : [])

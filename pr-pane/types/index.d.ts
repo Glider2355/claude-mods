@@ -122,6 +122,10 @@ export type PrList =
 
 export type DiffView = 'split' | 'unified'
 
+// 作業フォルダの中の、1 つのリポジトリ。dir は作業フォルダからの道（'' は作業フォルダそのもの）、
+// repo は "owner/name"（作業フォルダそのもののときは '')。
+export type RepoDir = { dir: string; repo: string }
+
 declare module 'claude-code' {
   interface PluginState {
     'pr-pane': {
@@ -160,6 +164,10 @@ declare module 'claude-code' {
       issue: Shaped<number | null>
       issueDetail: Shaped<IssueDetail>
       refInfo: Shaped<Record<string, RefInfo>>
+      // 作業フォルダがリポジトリでないとき（リポジトリを 2 つ以上載せたセッション）の、中のリポジトリ。
+      repoDirs: Shaped<RepoDir[]>
+      // そのうち、今出しているリポジトリのフォルダ。'' は作業フォルダそのもの。
+      repoDir: Shaped<string>
     }
   }
 }

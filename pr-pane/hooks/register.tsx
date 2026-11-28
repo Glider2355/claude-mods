@@ -17,6 +17,7 @@ import type {
   PrSnapshot,
   PrTab,
   RefInfo,
+  RepoDir,
 } from '../types'
 import {
   COMMENT_LIMIT,
@@ -31,7 +32,10 @@ import {
   loadList,
   loadPr,
   loadRef,
+  newestDir,
+  repoDirs,
   sessionIds,
+  setWorkDir,
 } from './github'
 import { cutPatch, splitRows } from './split'
 import type { Side, SplitRow } from './split'
@@ -41,7 +45,7 @@ import { baseName, dirName, statBlocks, treeOrder, treeRows } from './tree'
 
 const PANE = 'pr-pane'
 // ペインの下に出す。スクショで、どの版が動いているかが分かる。plugin.json の version と揃える。
-const VERSION = '0.6.0'
+const VERSION = '0.6.1'
 const TITLE = 'PR・Issue'
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
@@ -129,6 +133,10 @@ const issueDetail = atom(
 const refInfo = atom({ plugin: 'pr-pane', key: 'refInfo' } as const, {} as Record<string, RefInfo>, {
   shape: 'ref-info-1',
 })
+const repoDirList = atom({ plugin: 'pr-pane', key: 'repoDirs' } as const, [] as RepoDir[], {
+  shape: 'repo-dirs-1',
+})
+const repoDir = atom({ plugin: 'pr-pane', key: 'repoDir' } as const, '', { shape: 'repo-dir-1' })
 
 // issue と PR に付ける印。mine はこのセッション、child は子セッション（サブエージェントか、
 // create_session で作ったセッション）が扱っているもの。
@@ -159,8 +167,26 @@ const refTries = new Map<string, number>()
 const withoutTime = (value: object) => JSON.stringify({ ...value, fetchedAt: 0 })
 const sameButTime = (a: object, b: object) => withoutTime(a) === withoutTime(b)
 
+// GitHub から取る前に、選んであるリポジトリのフォルダを git と gh に伝える。選んだものは状態に
+// 持つので、コードを読み直したあとでも合う。
+async function useDir($: Engine) {
+  setWorkDir(await read($, repoDir))
+}
+
+// 作業フォルダの中のリポジトリを調べ、出すリポジトリを決める。選んであるものが無くなっていたら
+// （初めてのときも）、いちばん新しいコミットのあるリポジトリにする。
+async function findDirs($: Engine) {
+  const found = await repoDirs($)
+  if (JSON.stringify(await read($, repoDirList)) !== JSON.stringify(found)) await update($, repoDirList, () => found)
+  const chosen = await read($, repoDir)
+  if (found.some(one => one.dir === chosen)) return
+  const pick = found.length <= 1 ? (found[0]?.dir ?? '') : await newestDir($, found)
+  if (pick !== chosen) await update($, repoDir, () => pick)
+}
+
 async function fetchSnapshot($: Engine): Promise<PrSnapshot> {
   const fetchedAt = Date.now()
+  await useDir($)
   try {
     const found = await loadPr($, await read($, selected))
     return found.kind === 'ok'
@@ -178,6 +204,7 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   // モジュールが取りに行っていなければ（読み直しや中断で残っただけなら）、取りに行く。
   if (isFetchingFiles || (isSame && !force && now.kind === 'ok')) return
   isFetchingFiles = true
+  await useDir($)
   const isNewPr = !(now.kind !== 'idle' && now.prNumber === pr.number)
   if (isNewPr) {
     await update($, openPaths, () => [])
@@ -267,6 +294,7 @@ async function fetchList($: Engine) {
   isFetchingList = true
   if ((await read($, list)).kind !== 'ok') await update($, list, (): PrList => ({ kind: 'loading' }))
   try {
+    await useDir($)
     const got = await loadList($)
     await writeList($, { kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() })
   } catch (error) {
@@ -287,6 +315,7 @@ async function fetchIssues($: Engine) {
       if (now.kind !== 'ok' || now.filter !== filter) await update($, issues, (): IssueList => ({ kind: 'loading' }))
       let next: IssueList
       try {
+        await useDir($)
         const got = await loadIssues($, filter)
         next = { kind: 'ok', filter, items: got.items, isCut: got.isCut, fetchedAt: Date.now() }
       } catch (error) {
@@ -310,6 +339,7 @@ async function fetchIssue($: Engine, number: number) {
   }
   let next: IssueDetail
   try {
+    await useDir($)
     const got = await loadIssue($, number)
     next = { kind: 'ok', number, issue: got.issue, comments: got.comments, fetchedAt: Date.now() }
   } catch (error) {
@@ -371,6 +401,7 @@ async function fetchRefs($: Engine, force: boolean) {
     ])
     const known = await read($, refInfo)
     const found: Record<string, RefInfo> = {}
+    await useDir($)
     let fetched = 0
     for (const key of new Set(groupsOf(await readTracking($), prs).flatMap(group => group.keys))) {
       if (listed.has(key)) continue
@@ -417,6 +448,8 @@ async function refresh($: Engine, force = false) {
   if (isRefreshing) return
   isRefreshing = true
   try {
+    await findDirs($)
+    await useDir($)
     const repo = await currentRepo($)
     const name = repo ? `${repo.owner}/${repo.name}`.toLowerCase() : ''
     if ((await read($, repoName)) !== name) await update($, repoName, () => name)
@@ -473,6 +506,7 @@ async function noteChild($: Engine, keys: string[]) {
 // リポジトリの書かれていない番号（#12）は、今のリポジトリのものとして読む。
 async function keysOf($: Engine, seen: { refs: { repo: string; number: number }[]; numbers: number[] }) {
   if (seen.refs.length === 0 && seen.numbers.length === 0) return []
+  await useDir($)
   const repo = seen.numbers.length > 0 ? await currentRepo($) : null
   return touchedKeys(seen, repo ? `${repo.owner}/${repo.name}` : '')
 }
@@ -482,6 +516,21 @@ async function choose($: Engine, number: number | null) {
   await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
   await update($, tab, () => 'summary' as PrTab)
   await refresh($)
+}
+
+// 出すリポジトリを替える。前のリポジトリの PR・issue・差分を残さない。
+async function chooseDir($: Engine, dir: string) {
+  if ((await read($, repoDir)) === dir) return
+  await update($, repoDir, () => dir)
+  await update($, selected, () => null)
+  await update($, issue, () => null)
+  await update($, focused, () => null)
+  await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
+  await update($, list, (): PrList => ({ kind: 'idle' }))
+  await update($, issues, (): IssueList => ({ kind: 'idle' }))
+  await update($, issueDetail, (): IssueDetail => ({ kind: 'idle' }))
+  await update($, files, (): PrFiles => ({ kind: 'idle' }))
+  await refresh($, true)
 }
 
 // どの画面からでも初めの画面に戻す。描けない状態にはまっても、ここから出られる。
@@ -762,6 +811,18 @@ export const register: Register = on => {
           {ones.map(one => (
             <Button key={`tab-${one}`} plain dimColor={!isOn(one)} onPress={() => showTab($, one)}>
               {isOn(one) ? `[${TAB_LABEL[one]}]` : TAB_LABEL[one]}
+            </Button>
+          ))}
+        </Box>
+      )
+      // リポジトリを 2 つ以上載せたセッションでは、いちばん上で出すリポジトリを選ぶ。
+      const dirs = await read($, repoDirList)
+      const dirNow = await read($, repoDir)
+      const repoRow = dirs.length > 1 && (
+        <Box flexDirection="row" gap={2} marginBottom={1}>
+          {dirs.map(one => (
+            <Button key={`repo:${one.dir}`} plain dimColor={one.dir !== dirNow} onPress={() => chooseDir($, one.dir)}>
+              {one.dir === dirNow ? `[${one.repo}]` : one.repo}
             </Button>
           ))}
         </Box>
@@ -1483,6 +1544,7 @@ export const register: Register = on => {
 
       return (
         <Box flexDirection="column">
+          {repoRow}
           {tabs}
           {isPrView(current) && backRow}
           {isPrView(current) && header()}
