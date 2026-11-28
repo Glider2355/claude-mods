@@ -45,8 +45,21 @@ import { baseName, dirName, statBlocks, treeOrder, treeRows } from './tree'
 
 const PANE = 'pr-pane'
 // ペインの下に出す。スクショで、どの版が動いているかが分かる。plugin.json の version と揃える。
-const VERSION = '0.6.1'
+const VERSION = '0.8.0'
 const TITLE = 'PR・Issue'
+
+// ペインが開いているか。閉じているあいだだけ、デスクトップアプリのプロンプトの上に「開く」ボタンを出す。
+const isOpen = atom({ plugin: 'pr-pane', key: 'isOpen' } as const, true as boolean, { shape: 'open-1' })
+
+// ペインを開き、開いているかをエンジンの記録から読み直す。
+async function openPane($: Engine, focus = false) {
+  try {
+    await $.ui.open({ id: PANE, title: TITLE, focus })
+  } finally {
+    const isUp = (await $.ui.panes()).some(pane => pane.id === PANE)
+    await update($, isOpen, () => isUp)
+  }
+}
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
 // 「担当」で、1 回の取り直しで名前を取りに行く issue / PR の数。
@@ -642,7 +655,7 @@ export const register: Register = on => {
       description: '今のブランチの PR をペインに出す（閉じたあと開き直す）',
     })
     // 画面がまだ付いていないと断られるが、付いたときに出るので気にしない。
-    void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+    void openPane($).catch(() => undefined)
     // コードを入れ替えて読み直したときは、状態が同じでも描き直す（古い版の絵を残さない）。
     try {
       $.ui.invalidate('ui.render')
@@ -656,22 +669,44 @@ export const register: Register = on => {
   })
 
   // デスクトップアプリで、会話の上を右クリックしたメニューから開けるようにする（/pr-pane と打たなくてよい）。
+  // クラウドのセッションでは、アプリがこのメニューを mod に聞かないので出ない。そこでは下のボタンを使う。
   on('ui.render', { component: 'ContextMenu' }, ($, e) => {
     const { Button, Text } = $.ui.resolve(e)
-    const open = async () => {
-      await $.ui.open({ id: PANE, title: TITLE, focus: true })
-      void refresh($)
-    }
 
     return (
-      <Button key="open-pr-pane" onPress={() => void open().catch(() => undefined)}>
+      <Button key="open-pr-pane" onPress={() => void openPane($, true).then(() => { void refresh($) }).catch(() => undefined)}>
         PR のペインを開く <Text dimColor>今のブランチの PR と issue</Text>
       </Button>
     )
   })
 
+  // ペインを閉じているあいだ、デスクトップアプリのプロンプトのすぐ上に「開く」ボタンを出す。
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || e.props.hasSurvey || (await read($, isOpen))) {
+      return next(e)
+    }
+    const { Box, Button } = $.ui.resolve(e)
+
+    return (
+      <Box>
+        <Button key="reopen-pr-pane" onPress={() => void openPane($, true).then(() => { void refresh($) }).catch(() => undefined)}>
+          PR のペインを開く
+        </Button>
+      </Box>
+    )
+  })
+
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (e.id === PANE) {
+      await Promise.resolve(update($, isOpen, () => false)).catch(() => undefined)
+    }
+
+    return closed
+  })
+
   on('command.run', { command: 'pr-pane' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await openPane($)
     void refresh($)
 
     return { text: 'PR のペインを開きました。' }

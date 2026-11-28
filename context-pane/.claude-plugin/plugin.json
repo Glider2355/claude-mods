@@ -1,6 +1,6 @@
 {
   "name": "context-pane",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "スキル・CLAUDE.md・md などのファイルを何回読み、コンテキストウィンドウをどれだけ使っているかを、チャットの横のペインに出し続ける。/context と同じ内訳（常駐するもの・道具ごと）も並べる",
   "types": "./types/index.d.ts"
 }

@@ -28,8 +28,21 @@ import type { Hit } from './count'
 
 const PANE = 'context-pane'
 // ペインの下に出す。スクショで、どの版が動いているかが分かる。plugin.json の version と揃える。
-const VERSION = '0.1.0'
+const VERSION = '0.3.0'
 const TITLE = 'コンテキスト'
+
+// ペインが開いているか。閉じているあいだだけ、デスクトップアプリのプロンプトの上に「開く」ボタンを出す。
+const isOpen = atom({ plugin: 'context-pane', key: 'isOpen' } as const, true as boolean, { shape: 'open-1' })
+
+// ペインを開き、開いているかをエンジンの記録から読み直す。
+async function openPane($: Engine, focus = false) {
+  try {
+    await $.ui.open({ id: PANE, title: TITLE, focus })
+  } finally {
+    const isUp = (await $.ui.panes()).some(pane => pane.id === PANE)
+    await update($, isOpen, () => isUp)
+  }
+}
 // 「読んだもの」で一度に出す行。
 const PAGE = 30
 // 道具の呼び出しのあとに内訳を取り直すときの、あいだの長さ。
@@ -234,7 +247,7 @@ export const register: Register = on => {
       description: '読んだスキル・md と、コンテキストウィンドウの内訳をペインに出す（閉じたあと開き直す）',
     })
     // 画面がまだ付いていないと断られるが、付いたときに出るので気にしない。
-    void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+    void openPane($).catch(() => undefined)
     // コードを入れ替えて読み直したときは、状態が同じでも描き直す（古い版の絵を残さない）。
     try {
       $.ui.invalidate('ui.render')
@@ -248,22 +261,44 @@ export const register: Register = on => {
   })
 
   // デスクトップアプリで、会話の上を右クリックしたメニューから開けるようにする（/context-pane と打たなくてよい）。
+  // クラウドのセッションでは、アプリがこのメニューを mod に聞かないので出ない。そこでは下のボタンを使う。
   on('ui.render', { component: 'ContextMenu' }, ($, e) => {
     const { Button, Text } = $.ui.resolve(e)
-    const open = async () => {
-      await $.ui.open({ id: PANE, title: TITLE, focus: true })
-      void catchUp($)
-    }
 
     return (
-      <Button key="open-context-pane" onPress={() => void open().catch(() => undefined)}>
+      <Button key="open-context-pane" onPress={() => void openPane($, true).then(() => { void catchUp($) }).catch(() => undefined)}>
         コンテキストのペインを開く <Text dimColor>読んだもの・ウィンドウの使用量</Text>
       </Button>
     )
   })
 
+  // ペインを閉じているあいだ、デスクトップアプリのプロンプトのすぐ上に「開く」ボタンを出す。
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || e.props.hasSurvey || (await read($, isOpen))) {
+      return next(e)
+    }
+    const { Box, Button } = $.ui.resolve(e)
+
+    return (
+      <Box>
+        <Button key="reopen-context-pane" onPress={() => void openPane($, true).then(() => { void catchUp($) }).catch(() => undefined)}>
+          コンテキストのペインを開く
+        </Button>
+      </Box>
+    )
+  })
+
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (e.id === PANE) {
+      await Promise.resolve(update($, isOpen, () => false)).catch(() => undefined)
+    }
+
+    return closed
+  })
+
   on('command.run', { command: 'context-pane' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await openPane($)
     void catchUp($)
 
     return { text: 'コンテキストのペインを開きました。' }
