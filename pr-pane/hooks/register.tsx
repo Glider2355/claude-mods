@@ -655,6 +655,21 @@ export const register: Register = on => {
     return started
   })
 
+  // デスクトップアプリで、会話の上を右クリックしたメニューから開けるようにする（/pr-pane と打たなくてよい）。
+  on('ui.render', { component: 'ContextMenu' }, ($, e) => {
+    const { Button, Text } = $.ui.resolve(e)
+    const open = async () => {
+      await $.ui.open({ id: PANE, title: TITLE, focus: true })
+      void refresh($)
+    }
+
+    return (
+      <Button key="open-pr-pane" onPress={() => void open().catch(() => undefined)}>
+        PR のペインを開く <Text dimColor>今のブランチの PR と issue</Text>
+      </Button>
+    )
+  })
+
   on('command.run', { command: 'pr-pane' }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
