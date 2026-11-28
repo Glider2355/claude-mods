@@ -72,7 +72,8 @@ export type PrList =
   | { kind: 'error'; message: string; fetchedAt: number }
   | { kind: 'ok'; items: PrListItem[]; isCut: boolean; fetchedAt: number }
 
-export type DiffView = 'split' | 'unified'
+// split は赤・緑の地の左右、code は言語の色の左右、unified は 1 本にまとめた差分。
+export type DiffView = 'split' | 'code' | 'unified'
 
 declare module 'claude-code' {
   interface PluginState {

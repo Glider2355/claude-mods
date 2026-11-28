@@ -635,6 +635,44 @@ export const register: Register = on => {
           update($, openPaths, paths =>
             paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
           )
+        // 左右に、言語の色を付けて出す。アプリの Code は「言語の色」か「差分の色」のどちらかしか
+        // 出せないので、ここでは言語の色を取り、変えた行は行頭の - と + で示す。
+        // @@ ごとに Code を左右に 1 つずつ。片側にしか無い行は、もう片側を空の行にして高さを揃える。
+        const codePatch = (rows: SplitRow[], path: string): JSX.Element[] => {
+          const out: JSX.Element[] = []
+          let lines: { left: Side; right: Side }[] = []
+          // 空の行は空白 1 つにする。何も無い行が最後に来ると、切り詰められて左右の高さがずれうる。
+          const text = (one: Side) => (one.kind === 'empty' ? ' ' : `${SIDE_MARK[one.kind]} ${one.text}`)
+          const half = (sides: Side[]) => (
+            <Box width="50%" flexShrink={1} flexDirection="column">
+              <Code source={sides.map(text).join('\n')} path={path} wrap="truncate-end" />
+            </Box>
+          )
+          const flush = () => {
+            if (lines.length === 0) return
+            out.push(
+              <Box flexDirection="row" gap={1}>
+                {half(lines.map(one => one.left))}
+                {half(lines.map(one => one.right))}
+              </Box>,
+            )
+            lines = []
+          }
+          for (const row of rows) {
+            if (row.kind === 'line') {
+              lines.push(row)
+              continue
+            }
+            flush()
+            out.push(
+              <Text mono dimColor wrap="truncate-end">
+                {row.text}
+              </Text>,
+            )
+          }
+          flush()
+          return out
+        }
         const viewButton = (to: DiffView, label: string) => (
           <Button key={`view-${to}`} plain dimColor={view !== to} onPress={() => update($, diffView, () => to)}>
             {view === to ? `[${label}]` : label}
@@ -662,12 +700,14 @@ export const register: Register = on => {
           const shown = rowLimit[file.path] ?? ROW_PAGE
           // 「まとめて出す」も同じだけの行で切る。
           const rows = splitRows(file.patch)
-          const rest = (view === 'split' ? rows.length : file.patch.split('\n').length) - shown
+          const rest = (view === 'unified' ? file.patch.split('\n').length : rows.length) - shown
           return [
             head,
             ...(view === 'split'
               ? splitPatch(rows.slice(0, shown))
-              : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
+              : view === 'code'
+                ? codePatch(rows.slice(0, shown), file.path)
+                : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
             rest > 0 && (
               <Button
                 key={`more-rows:${file.path}`}
@@ -686,7 +726,8 @@ export const register: Register = on => {
             {filesLink}
           </Box>,
           <Box flexDirection="row" gap={2}>
-            {viewButton('split', '左右に並べる')}
+            {viewButton('split', '左右（差分の色）')}
+            {viewButton('code', '左右（言語の色）')}
             {viewButton('unified', 'まとめて出す')}
           </Box>,
           state.isListCut && <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>,

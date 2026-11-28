@@ -472,3 +472,30 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)
   await ui.unmount()
 })
+
+test('左右（言語の色）は、@@ ごとに Code を左右に 1 つずつ並べ、片側だけの行は空の行で高さを揃える', async ($, on) => {
+  const patch = '@@ -1,2 +1,3 @@ fn\n const a = 1\n-const b = 2\n+const b = 3\n+const c = 4\n@@ -9,1 +10,1 @@\n-old\n+new'
+  const file = JSON.stringify({ path: 'src/a.ts', status: 'modified', additions: 3, deletions: 2, patch, cut: false })
+  engine(on, argv => (argv[1] === 'api' ? ran(0, file) : ran(0, PR_JSON)))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await mountReady($, surface)
+    await ui.press({ key: 'tab-diff' })
+    await ui.press({ key: 'file:src/a.ts' })
+    await ui.press({ key: 'view-code' })
+    const codes = await ui.findAll({ type: 'Code' })
+    // 言語の色は format を付けない Code にだけ付く。path で言語を決める。
+    expect(codes.map(code => [code.props.format, code.props.path])).toEqual(Array(4).fill([undefined, 'src/a.ts']))
+    expect(codes.map(code => code.props.source)).toEqual([
+      '  const a = 1\n- const b = 2\n ',
+      '  const a = 1\n+ const b = 3\n+ const c = 4',
+      '- old',
+      '+ new',
+    ])
+    expect((await ui.findAll({ type: 'Text', text: /^@@ / })).map(text => text.text)).toEqual(['@@ -1,2 +1,3 @@ fn', '@@ -9,1 +10,1 @@'])
+    await ui.press({ key: 'view-split' })
+    await ui.press({ key: 'file:src/a.ts' })
+    await ui.unmount()
+  }
+})
