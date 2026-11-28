@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import type {
+  ChildSession,
   DiffView,
   PrCheckResult,
   PrFile,
@@ -11,7 +12,7 @@ import type {
   PrSnapshot,
   PrTab,
 } from '../types'
-import { createdPrs, errorText, loadFiles, loadList, loadPr } from './github'
+import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
 import { splitRows } from './split'
 import type { Side } from './split'
 
@@ -41,11 +42,39 @@ const fileLimit = atom({ plugin: 'pr-pane', key: 'fileLimit' } as const, FILE_PA
   shape: 'file-limit-1',
 })
 const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
-  shape: 'list-2',
+  shape: 'list-3',
 })
 const created = atom({ plugin: 'pr-pane', key: 'created' } as const, [] as string[], {
   shape: 'created-1',
 })
+const childCreated = atom({ plugin: 'pr-pane', key: 'childCreated' } as const, [] as string[], {
+  shape: 'child-created-1',
+})
+const children = atom({ plugin: 'pr-pane', key: 'children' } as const, [] as ChildSession[], {
+  shape: 'children-1',
+})
+
+// 一覧と概要で PR に付ける印。mine はこのセッション、child は子セッション（サブエージェントか、
+// create_session で作ったセッション）が作ったもの。
+type Origin = 'mine' | 'child' | 'other'
+
+const ORIGIN_MARK: Record<Exclude<Origin, 'other'>, { mark: string; color: string; label: string }> = {
+  mine: { mark: '★', color: 'claude', label: 'このセッション' },
+  child: { mark: '◆', color: 'suggestion', label: '子セッション' },
+}
+
+// このセッションの ID（cse_ を除いた形）。クラウドのセッションでだけ入る。読めない場所では ''。
+let ownSession: string | undefined
+const ownSessionId = async ($: Engine) => {
+  if (ownSession === undefined) {
+    try {
+      ownSession = sessionIds(String((await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID')) ?? ''))[0] ?? ''
+    } catch {
+      ownSession = ''
+    }
+  }
+  return ownSession
+}
 
 // PR の URL から "owner/repo#番号" を作る。作った PR と一覧の PR を突き合わせる鍵。
 const prKey = (url: string) => {
@@ -252,7 +281,24 @@ export const register: Register = on => {
       const text = `${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`
       const keys = createdPrs(text).map(f => `${f.repo}#${f.number}`)
       if (keys.length > 0) {
-        await update($, created, now => [...now, ...keys.filter(k => !now.includes(k))])
+        // サブエージェントの道具の呼び出しには agentId が付く。
+        const agentId = (e as { agentId?: unknown }).agentId
+        const add = (now: string[]) => [...now, ...keys.filter(k => !now.includes(k))]
+        if (typeof agentId === 'string' && agentId !== '') await update($, childCreated, add)
+        else await update($, created, add)
+      }
+    }
+    // 子セッションを作ったら、その ID と push 先のブランチを覚える。子の PR の本文には
+    // https://claude.ai/code/session_… が入るので、一覧ではそれで見分ける。
+    if (/(^|__)create_session$/.test(e.tool) && 'result' in ran) {
+      const answer = ran as { text?: string; result?: unknown }
+      const own = await ownSessionId($)
+      const id = sessionIds(`${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`).find(one => one !== own)
+      const branch = (e as { outcome_branch?: unknown }).outcome_branch
+      if (id) {
+        await update($, children, now =>
+          now.some(c => c.id === id) ? now : [...now, { id, branch: typeof branch === 'string' ? branch : '' }],
+        )
       }
     }
     if (
@@ -271,6 +317,26 @@ export const register: Register = on => {
     const current = await read($, tab)
     const chosen = await read($, selected)
     const madeHere = new Set(await read($, created))
+    const madeByChild = new Set(await read($, childCreated))
+    const kids = await read($, children)
+    const childIds = new Set(kids.map(c => c.id))
+    const childBranches = new Set(kids.map(c => c.branch).filter(b => b !== ''))
+    const own = await ownSessionId($)
+    // 道具の呼び出しで見た作成を先に信じる。サブエージェントの PR の本文には親のセッションの
+    // URL が入るので、本文で「このセッション」と見るのは最後にする。
+    const originOf = (url: string, head: string, sessions: readonly string[]): Origin => {
+      const key = prKey(url)
+      if (madeHere.has(key)) return 'mine'
+      if (madeByChild.has(key)) return 'child'
+      if (sessions.some(id => childIds.has(id)) || childBranches.has(head)) return 'child'
+      if (own !== '' && sessions.includes(own)) return 'mine'
+      return 'other'
+    }
+    const originBadge = (origin: Origin) => {
+      if (origin === 'other') return ''
+      const { mark, color } = ORIGIN_MARK[origin]
+      return <Text color={color}>{mark} </Text>
+    }
 
     const refreshButton = (
       <Button key="refresh" plain onPress={() => refresh($, true)}>
@@ -301,7 +367,16 @@ export const register: Register = on => {
             <Link href={snap.pr.url}>
               #{snap.pr.number} {snap.pr.title}
             </Link>
-            {madeHere.has(prKey(snap.pr.url)) && <Text color="claude">★ このセッションで作った PR</Text>}
+            {(() => {
+              const origin = originOf(snap.pr.url, snap.pr.head, sessionIds(snap.pr.body))
+              if (origin === 'other') return null
+              const { mark, color, label } = ORIGIN_MARK[origin]
+              return (
+                <Text color={color}>
+                  {mark} {label}で作った PR
+                </Text>
+              )
+            })()}
           </Box>
         )
       }
@@ -353,17 +428,29 @@ export const register: Register = on => {
       }
       if (state.items.length === 0) return <Text dimColor>開いている PR はありません。</Text>
       const shownNumber = snap.kind === 'ok' ? snap.pr.number : null
-      // このセッションで作った PR を先に並べる。中の順は GitHub の返した順（新しい順）のまま。
-      const mine = state.items.filter(item => madeHere.has(prKey(item.url)))
-      const others = state.items.filter(item => !madeHere.has(prKey(item.url)))
-      const row = (item: (typeof state.items)[number], isMine: boolean) => {
+      // このセッション、子セッションで作った PR の順に先に並べる。中の順は GitHub の返した順
+      // （新しい順）のまま。
+      const origins = new Map(state.items.map(item => [item.number, originOf(item.url, item.head, item.sessions)]))
+      const mine = state.items.filter(item => origins.get(item.number) === 'mine')
+      const fromChildren = state.items.filter(item => origins.get(item.number) === 'child')
+      const others = state.items.filter(item => origins.get(item.number) === 'other')
+      const counts = [
+        mine.length > 0 ? `★ このセッションで作った ${mine.length} 件` : '',
+        fromChildren.length > 0 ? `◆ 子セッションで作った ${fromChildren.length} 件` : '',
+      ].filter(Boolean)
+      const divider = (label: string) => (
+        <Box marginTop={1}>
+          <Text dimColor>── {label} ──</Text>
+        </Box>
+      )
+      const row = (item: (typeof state.items)[number], origin: Origin) => {
         const ci = CHECK_MARK[item.ci]
         const review = REVIEW_LABEL[item.reviewDecision]
         return (
           <Box flexDirection="column" marginTop={1}>
             <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
               {item.number === shownNumber ? '● ' : ''}
-              {isMine ? <Text color="claude">★ </Text> : ''}
+              {originBadge(origin)}
               <Text color={ci.color}>{ci.mark}</Text> #{item.number} {item.title}
             </Button>
             <Text dimColor wrap="truncate-end">
@@ -379,16 +466,15 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Text dimColor>
             開いている PR {state.items.length} 件
-            {mine.length > 0 ? `（★ このセッションで作った ${mine.length} 件）` : ''}。押すとその PR を開く
+            {counts.length > 0 ? `（${counts.join('・')}）` : ''}。押すとその PR を開く
           </Text>
           {state.isCut && <Text color="warning">多すぎるため、一部だけ出しています。</Text>}
-          {mine.map(item => row(item, true))}
-          {mine.length > 0 && others.length > 0 && (
-            <Box marginTop={1}>
-              <Text dimColor>── ほかの PR ──</Text>
-            </Box>
-          )}
-          {others.map(item => row(item, false))}
+          {mine.length > 0 && divider('★ このセッションで作った PR')}
+          {mine.map(item => row(item, 'mine'))}
+          {fromChildren.length > 0 && divider('◆ 子セッションで作った PR')}
+          {fromChildren.map(item => row(item, 'child'))}
+          {counts.length > 0 && others.length > 0 && divider('ほかの PR')}
+          {others.map(item => row(item, 'other'))}
         </Box>
       )
     }

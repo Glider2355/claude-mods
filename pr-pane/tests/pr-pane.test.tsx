@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 const PANE = {
@@ -327,5 +327,57 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters/ })).toBeDefined()
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('子セッション（サブエージェントか create_session で作ったセッション）の PR は ◆ を付けて、このセッションの ★ の次に出す', async ($, on) => {
+  const item = (number: number, head: string, body: string) => ({
+    number,
+    title: `PR ${number}`,
+    url: `https://github.com/o/r/pull/${number}`,
+    headRefName: head,
+    author: { login: 'claude' },
+    isDraft: false,
+    reviewDecision: '',
+    statusCheckRollup: [],
+    body,
+  })
+  const list = JSON.stringify([
+    item(11, 'feat/someone', '人の PR'),
+    item(10, 'claude/child-work', '本文にセッションの URL が無い'),
+    item(9, 'claude/other', '🤖 Generated\n\nhttps://claude.ai/code/session_CHILDSESS01'),
+    item(8, 'claude/sub', 'サブエージェントが作った\n\nhttps://claude.ai/code/session_OWNSESSION01'),
+    item(7, 'claude/mine', '前に作った\n\nhttps://claude.ai/code/session_OWNSESSION01'),
+  ])
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, list)
+    const number = Number(argv[3] ?? 42)
+    const one = JSON.parse(list).find((pr: { number: number }) => pr.number === number)
+    return ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), ...(one ?? {}), number: Number.isNaN(number) ? 42 : number }))
+  })
+  mock.env(on, { CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_OWNSESSION01' })
+  on('tool.call', (_, e) =>
+    e.tool === 'mcp__claude-code-remote__create_session'
+      ? { result: { content: [{ type: 'text', text: '{"session_id":"session_CHILDSESS01","status":"running"}' }] }, text: '' }
+      : { result: { stdout: 'https://github.com/o/r/pull/8\n', stderr: '', interrupted: false }, text: 'https://github.com/o/r/pull/8' },
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const callTool = $.tool.call as unknown as (call: Record<string, unknown>) => Promise<unknown>
+  await callTool({ tool: 'mcp__claude-code-remote__create_session', prompt: 'やって', outcome_branch: 'claude/child-work' })
+  await callTool({ tool: 'Bash', command: 'gh pr create --title t --body b', agentId: 'agent-1' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件・◆ 子セッションで作った 3 件/ })).toBeDefined()
+  const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
+  expect(buttons[0]).toMatch(/★.*#7/)
+  expect(buttons.slice(1, 4).every(text => text.includes('◆'))).toBe(true)
+  expect(buttons.slice(1, 4).join(' ')).toMatch(/#10.*#9.*#8/)
+  expect(buttons[4]).toMatch(/#11/)
+  expect(buttons[4]).not.toMatch(/[★◆]/)
+
+  await ui.press({ key: 'pr:9' })
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った PR/ })).toBeDefined()
   await ui.unmount()
 })

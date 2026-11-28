@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { createdPrs, parseRemote } from '../hooks/github'
+import { createdPrs, parseRemote, sessionIds } from '../hooks/github'
 import { splitRows } from '../hooks/split'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
@@ -27,4 +27,10 @@ test('作った PR の URL を、重ねずに拾う', () => {
     { repo: 'o/r', number: 7 },
     { repo: 'o/r', number: 8 },
   ])
+})
+
+test('PR の本文・環境・create_session の答えから、セッションの ID を前置きを除いて拾う', () => {
+  expect(sessionIds('https://claude.ai/code/session_01AbCdEfGh\nhttps://claude.ai/code/session_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
+  expect(sessionIds('cse_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
+  expect(sessionIds('my_session_x と env_01AbCdEfGh は違う')).toEqual([])
 })
