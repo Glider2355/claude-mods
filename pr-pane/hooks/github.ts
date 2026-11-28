@@ -4,7 +4,19 @@
 // 3. GitHub MCP: gh が無い場所
 import type { EngineInterface as Engine } from 'claude-code'
 
-import type { PrCheck, PrCheckResult, PrFile, PrInfo, PrListItem } from '../types'
+import type {
+  IssueComment,
+  IssueFilter,
+  IssueInfo,
+  IssueItem,
+  PrCheck,
+  PrCheckResult,
+  PrFile,
+  PrInfo,
+  PrListItem,
+  RefInfo,
+} from '../types'
+import { closingNumbers } from './track'
 
 export const PATCH_LIMIT = 20_000
 // 一覧は開いている PR を全部出す。MCP で取るときだけ、ページを回しすぎないよう上限を置く。
@@ -270,6 +282,7 @@ function restToPrInfo(raw: Json, runs: Json[]): PrInfo {
 
 const restToListItem = (raw: Json): PrListItem => ({
   sessions: Array.isArray(raw.sessions) ? sessionIds(raw.sessions.join(' ')) : sessionIds(String(raw.body ?? '')),
+  closes: Array.isArray(raw.closes) ? raw.closes.map(Number) : closingNumbers(String(raw.body ?? '')),
   number: Number(raw.number),
   title: String(raw.title ?? ''),
   url: String(raw.html_url ?? raw.url ?? ''),
@@ -424,9 +437,15 @@ export async function loadFiles(
   ])
 }
 
-// 本文は長いので、中のセッションの ID だけを持ってくる。
+// 本文は長いので、中のセッションの ID と「Closes #12」の番号だけを持ってくる。
+// 番号の拾い方は track.ts の closingNumbers と同じ。jq の文字列の中では \ の重ね方を誤りやすいので、
+// \ を使わない書き方にする（\b は「英字でない字か行頭」、\s は [[:space:]]）。
+const CLOSES_JQ =
+  '[(.body // "") | scan("(?i)(?:^|[^a-z])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[[:space:]]+' +
+  '(?:https://github[.]com/[^/[:space:]]+/[^/[:space:]]+/issues/|#)([0-9]+)") | .[0] | tonumber]'
 const LIST_JQ =
-  '.[] | {number, title, html_url, draft, head: .head.ref, user: .user.login, sessions: [(.body // "") | scan("session_[A-Za-z0-9]+")]}'
+  '.[] | {number, title, html_url, draft, head: .head.ref, user: .user.login, ' +
+  `sessions: [(.body // "") | scan("session_[A-Za-z0-9]+")], closes: ${CLOSES_JQ}}`
 
 // 開いている PR を全部。
 export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut: boolean }> {
@@ -452,6 +471,7 @@ export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut:
           reviewDecision: String(raw.reviewDecision ?? ''),
           ci: ciSummary(toChecks(raw.statusCheckRollup)),
           sessions: sessionIds(String(raw.body ?? '')),
+          closes: closingNumbers(String(raw.body ?? '')),
         }))
         return { items, isCut: items.length >= LIST_LIMIT }
       },
@@ -477,6 +497,214 @@ export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut:
           if (rows.length < 100) return { items, isCut: false }
         }
         return { items, isCut: true }
+      },
+    },
+  ])
+}
+
+// ---- issue ----
+// issue は REST で全部取れる（PR と違って、GraphQL でしか取れない項目を使わない）ので、
+// gh api、GitHub MCP の順に試す。
+
+// 1 ページ 100 件で、ここまで。REST の issue の一覧には PR も混ざるので、issue はこれより少ない。
+const ISSUE_PAGES = 5
+
+const ISSUE_JQ =
+  '.[] | {number, title, html_url, state, pr: (.pull_request != null), user: .user.login, ' +
+  'labels: [(.labels // [])[] | (.name? // .)], assignees: [(.assignees // [])[].login], comments, updated_at}'
+
+// 1 行に 1 つの JSON を、ページを回さずに取る。
+async function restRows($: Engine, path: string, jq: string): Promise<Json[]> {
+  const ran = await runGh($, ['api', path, '--jq', jq])
+  if (ran.exitCode !== 0) throw ghFailure(ran)
+  return jsonLines(ran.stdout, ran.isStdoutTruncated)
+}
+
+const names = (value: unknown, field: string): string[] =>
+  (Array.isArray(value) ? value : [])
+    .map(one => (typeof one === 'string' ? one : String(obj(one)[field] ?? '')))
+    .filter(name => name !== '')
+
+function commentCount(value: unknown): number {
+  if (typeof value === 'number') return value
+  if (Array.isArray(value)) return value.length
+  const total = obj(value).totalCount ?? obj(value).total_count
+  return typeof total === 'number' ? total : 0
+}
+
+// REST の形（gh api と MCP が返す）を 1 つの形に寄せる。URL が無ければ番号から作る。
+export function toIssueItem(raw: Json, repo: Repo | null): IssueItem {
+  const number = Number(raw.number)
+  const fallback = repo ? `https://github.com/${repo.owner}/${repo.name}/issues/${number}` : ''
+  return {
+    number,
+    title: String(raw.title ?? ''),
+    url: String(raw.html_url ?? raw.url ?? fallback),
+    state: upper(raw.state) === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    author: String(obj(raw.user).login ?? (typeof raw.user === 'string' ? raw.user : '')),
+    labels: names(raw.labels, 'name'),
+    assignees: names(raw.assignees, 'login'),
+    comments: commentCount(raw.comments),
+    updatedAt: String(raw.updated_at ?? raw.updatedAt ?? ''),
+  }
+}
+
+export async function loadIssues(
+  $: Engine,
+  filter: IssueFilter,
+): Promise<{ items: IssueItem[]; isCut: boolean }> {
+  const repo = await currentRepo($)
+
+  return firstUsable([
+    {
+      name: 'gh api',
+      run: async () => {
+        const { owner, name } = needRepo(repo)
+        const items: IssueItem[] = []
+        for (let page = 1; page <= ISSUE_PAGES; page++) {
+          const rows = await restRows(
+            $,
+            `repos/${owner}/${name}/issues?state=${filter}&per_page=100&page=${page}`,
+            ISSUE_JQ,
+          )
+          items.push(...rows.filter(raw => raw.pr !== true).map(raw => toIssueItem(raw, repo)))
+          if (rows.length < 100) return { items, isCut: false }
+        }
+        return { items, isCut: true }
+      },
+    },
+    {
+      name: 'GitHub MCP',
+      run: async () => {
+        const { owner, name } = needRepo(repo)
+        const items: IssueItem[] = []
+        let after: string | undefined
+        for (let page = 1; page <= ISSUE_PAGES; page++) {
+          const got = await mcpJson($, 'list_issues', {
+            owner,
+            repo: name,
+            state: filter === 'open' ? 'OPEN' : 'CLOSED',
+            perPage: 100,
+            fields: ['number', 'title', 'state', 'user', 'labels', 'assignees', 'comments', 'updated_at'],
+            ...(after ? { after } : {}),
+          })
+          const rows = Array.isArray(got) ? (got as Json[]) : asArray(obj(got).issues)
+          items.push(...rows.map(raw => toIssueItem(raw, repo)))
+          const info = obj(obj(got).pageInfo)
+          if (info.hasNextPage !== true || typeof info.endCursor !== 'string') return { items, isCut: false }
+          after = info.endCursor
+        }
+        return { items, isCut: true }
+      },
+    },
+  ])
+}
+
+// コメントは新しいほうからこの数だけ出す。本文はこの長さで切る。
+export const COMMENT_LIMIT = 50
+const COMMENT_BODY_LIMIT = 8000
+
+const COMMENT_JQ = `.[] | {user: .user.login, created_at, html_url, body: ((.body // "") | .[0:${COMMENT_BODY_LIMIT}])}`
+
+const toComment = (raw: Json): IssueComment => ({
+  author: String(obj(raw.user).login ?? (typeof raw.user === 'string' ? raw.user : '')),
+  createdAt: String(raw.created_at ?? ''),
+  url: String(raw.html_url ?? ''),
+  body: String(raw.body ?? '').slice(0, COMMENT_BODY_LIMIT),
+})
+
+// GitHub はコメントを古い順にしか返さない。新しいほうを出すために、最後のページと、
+// それが短いときはその前のページを取る。
+async function lastComments(total: number, page: (n: number) => Promise<Json[]>): Promise<IssueComment[]> {
+  if (total <= 0) return []
+  const last = Math.max(1, Math.ceil(total / COMMENT_LIMIT))
+  const rows = await page(last)
+  const before = last > 1 && rows.length < COMMENT_LIMIT ? await page(last - 1) : []
+  return [...before, ...rows].slice(-COMMENT_LIMIT).map(toComment)
+}
+
+export async function loadIssue(
+  $: Engine,
+  number: number,
+): Promise<{ issue: IssueInfo; comments: IssueComment[] }> {
+  const repo = await currentRepo($)
+  const toInfo = (raw: Json): IssueInfo => ({
+    ...toIssueItem(raw, repo),
+    body: String(raw.body ?? ''),
+    createdAt: String(raw.created_at ?? ''),
+  })
+
+  return firstUsable([
+    {
+      name: 'gh api',
+      run: async () => {
+        const { owner, name } = needRepo(repo)
+        const base = `repos/${owner}/${name}/issues/${number}`
+        const issue = toInfo(obj(await restGet($, base)))
+        const comments = await lastComments(issue.comments, page =>
+          restRows($, `${base}/comments?per_page=${COMMENT_LIMIT}&page=${page}`, COMMENT_JQ),
+        ).catch(() => [])
+        return { issue, comments }
+      },
+    },
+    {
+      name: 'GitHub MCP',
+      run: async () => {
+        const { owner, name } = needRepo(repo)
+        const args = { owner, repo: name, issue_number: number }
+        const issue = toInfo(obj(await mcpJson($, 'issue_read', { method: 'get', ...args })))
+        // MCP の issue は、コメントの数を返さないことがある。そのときは 1 ページ目（古いほうから）を出す。
+        const comments = await lastComments(Math.max(issue.comments, 1), page =>
+          mcpJson($, 'issue_read', { method: 'get_comments', ...args, perPage: COMMENT_LIMIT, page }).then(asArray),
+        ).catch(() => [])
+        return { issue, comments }
+      },
+    },
+  ])
+}
+
+const REF_JQ =
+  '{title, html_url, state, pr: (.pull_request != null), merged: (.pull_request.merged_at != null)}'
+
+// 番号で名指しされた issue / PR の名前と状態。issue の口は PR の番号でも答える。
+// GitHub に無ければ missing。取りに行けなかったときは投げる（次に取り直す）。
+export async function loadRef($: Engine, repo: Repo, number: number): Promise<RefInfo> {
+  const toRef = (raw: Json, merged: boolean): RefInfo => {
+    const url = String(raw.html_url ?? `https://github.com/${repo.owner}/${repo.name}/issues/${number}`)
+    return {
+      kind: 'ok',
+      title: String(raw.title ?? ''),
+      url,
+      isPr: raw.pr === true || /\/pull\/\d+/.test(url),
+      state: merged ? 'MERGED' : upper(raw.state) === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    }
+  }
+
+  return firstUsable<RefInfo>([
+    {
+      name: 'gh api',
+      run: async () => {
+        const ran = await runGh($, ['api', `repos/${repo.owner}/${repo.name}/issues/${number}`, '--jq', REF_JQ])
+        if (ran.exitCode === 0) {
+          const raw = obj(JSON.parse(ran.stdout))
+          return toRef(raw, raw.merged === true)
+        }
+        if (/HTTP 404|HTTP 410|not found/i.test(ran.stderr)) return { kind: 'missing' }
+        throw ghFailure(ran)
+      },
+    },
+    {
+      name: 'GitHub MCP',
+      run: async () => {
+        const args = { owner: repo.owner, repo: repo.name }
+        const raw = obj(await mcpJson($, 'issue_read', { method: 'get', ...args, issue_number: number }))
+        const ref = toRef(raw, false)
+        if (ref.kind !== 'ok' || !ref.isPr || ref.state === 'OPEN') return ref
+        // issue の口は、閉じた PR がマージされたかを言わない。
+        const pr = await mcpJson($, 'pull_request_read', { method: 'get', ...args, pullNumber: number })
+          .then(obj)
+          .catch(() => ({}) as Json)
+        return pr.merged === true || pr.merged_at ? { ...ref, state: 'MERGED' } : ref
       },
     },
   ])
