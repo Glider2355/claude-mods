@@ -293,7 +293,7 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
   await ui.unmount()
 })
 
-test('このセッションで gh pr create した PR は、一覧の先頭に ★ を付けて出し、概要にも出す', async ($, on) => {
+test('このセッションで gh pr create した PR と今のブランチの PR は、一覧の先頭に ★ を付けて出し、概要にも出す', async ($, on) => {
   engine(on, argv => {
     if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
     if (argv[2] === 'list') return ran(0, LIST_JSON)
@@ -312,14 +312,13 @@ test('このセッションで gh pr create した PR は、一覧の先頭に �
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
-  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
+  // 作った #7 と、今のブランチ（fix/chapters）の #42 が、このセッションが扱っている PR。
+  expect(await ui.find({ type: 'Text', text: /★ このセッション 2 件/ })).toBeDefined()
   const buttons = await ui.findAll({ type: 'Button', text: /#\d+/ })
-  expect(buttons[0]?.text).toContain('★')
-  expect(buttons[0]?.text).toContain('#7')
-  expect(buttons[1]?.text).not.toContain('★')
+  expect(buttons.map(b => b.text).join(' ')).toMatch(/★.*#42.*★.*#7/)
 
   await ui.press({ key: 'pr:7' })
-  expect(await ui.find({ type: 'Text', text: /このセッションで作った PR/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /★ このセッションが扱っている PR/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -391,16 +390,16 @@ test('子セッション（サブエージェントか create_session で作っ�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
-  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った 3 件/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッション 3 件/ })).toBeDefined()
   const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
   expect(buttons.slice(0, 3).every(text => text.includes('◆'))).toBe(true)
   expect(buttons.slice(0, 3).join(' ')).toMatch(/#10.*#9.*#8/)
-  // 本文に親のセッションの URL があるだけの PR は、作るところを見ていないので印を付けない。
+  // 本文に親のセッションの URL があるだけの PR は、扱うところを見ていないので印を付けない。
   expect(buttons.slice(3).join(' ')).toMatch(/#11.*#7/)
   expect(buttons.slice(3).join(' ')).not.toMatch(/[★◆]/)
 
   await ui.press({ key: 'pr:9' })
-  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った PR/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッションが扱っている PR/ })).toBeDefined()
   await ui.unmount()
 })
 
