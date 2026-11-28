@@ -61,6 +61,9 @@ const closedDirs = atom({ plugin: 'pr-pane', key: 'closedDirs' } as const, [] as
 const isTreeHidden = atom({ plugin: 'pr-pane', key: 'isTreeHidden' } as const, false, {
   shape: 'tree-hidden-1',
 })
+const focused = atom({ plugin: 'pr-pane', key: 'focused' } as const, null as string | null, {
+  shape: 'focused-1',
+})
 const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
   shape: 'list-3',
 })
@@ -131,6 +134,7 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
     await update($, fileLimit, () => FILE_PAGE)
     await update($, rowLimits, () => ({}))
     await update($, closedDirs, () => [])
+    await update($, focused, () => null)
   }
   await update($, files, (): PrFiles => ({ kind: 'loading', prNumber: pr.number, headSha: pr.headSha }))
   try {
@@ -171,15 +175,33 @@ function autoOpen(all: readonly PrFile[]): string[] {
   return open
 }
 
-// ペインの中で、key の要素（ファイルの見出し）か、いちばん上まで動かす。動かせない画面や古い
-// エンジンでは何もしない。描き直しの前で key がまだ無いときは、少し待ってもう一度だけ試す。
-async function reveal($: Engine, to: { key: string } | 'start') {
+// ペインの中で、key の要素（ファイルの見出し）か、いちばん上まで動かす。動いたかを返す。
+// key の要素の場所は、画面が描いたあとでエンジンに伝える。伝わる前や、描き直しの前で key が
+// まだ無いときは断られるので、少し待って試し直す。場所を伝えない画面や古いエンジンでは false。
+async function reveal($: Engine, to: { key: string } | 'start'): Promise<boolean> {
   try {
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) await $.clock.sleep(200)
       const moved = await $.ui.scroll({ in: PANE, to, block: 'start' })
-      if (!moved?.deny) return
-      await $.clock.sleep(150)
+      if (!moved?.deny) return true
     }
+  } catch {
+    // 動かせない。
+  }
+  return false
+}
+
+// ツリーで押したファイルの見出しまで動かす。動かせない画面では、そのファイルだけを出す
+// （ツリーのすぐ下に差分が来る）。押した手は待たせない。
+async function goToFile($: Engine, path: string) {
+  try {
+    if (await reveal($, { key: `file:${path}` })) {
+      // 開いたぶん下が伸びる。画面が伸びたあとの場所を伝えてから、もう一度合わせる。
+      await $.clock.sleep(400)
+      await reveal($, { key: `file:${path}` })
+      return
+    }
+    await update($, focused, () => path)
   } catch {
     // 動かせなくても、ファイルは開いている。
   }
@@ -245,6 +267,7 @@ async function reset($: Engine) {
   await update($, fileLimit, () => FILE_PAGE)
   await update($, closedDirs, () => [])
   await update($, isTreeHidden, () => false)
+  await update($, focused, () => null)
   await update($, selected, () => null)
   await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
   await refresh($, true)
@@ -701,6 +724,9 @@ export const register: Register = on => {
         const isTreeShown = !(await read($, isTreeHidden))
         // 差分はツリーと同じ順に並べる。ツリーが、そのまま下の差分の目次になる。
         const ordered = treeOrder(state.files)
+        // 見出しまで動かせない画面で、ツリーから選んだファイル。あれば、そのファイルだけを出す。
+        const focus = await read($, focused)
+        const only = focus === null ? undefined : ordered.find(file => file.path === focus)
         const toggle = (path: string) =>
           update($, openPaths, paths =>
             paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
@@ -710,12 +736,21 @@ export const register: Register = on => {
             paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
           )
         // ツリーのファイルを押したら、その差分を開いて、見出しまで動かす。まだ出していない
-        // （「ほか N ファイル」の先の）ファイルなら、そこまで出す。
+        // （「ほか N ファイル」の先の）ファイルなら、そこまで出す。同じ値は書かない（書くたびに
+        // ペイン全体が描き直される）。
         const jump = async (path: string) => {
           const index = ordered.findIndex(file => file.path === path)
-          await update($, openPaths, paths => (paths.includes(path) ? paths : [...paths, path]))
-          await update($, fileLimit, n => (index < n ? n : Math.ceil((index + 1) / FILE_PAGE) * FILE_PAGE))
-          void reveal($, { key: `file:${path}` })
+          if (!opened.has(path)) await update($, openPaths, paths => (paths.includes(path) ? paths : [...paths, path]))
+          if (only) {
+            if (only.path !== path) await update($, focused, () => path)
+            return
+          }
+          if (index >= limit) await update($, fileLimit, () => Math.ceil((index + 1) / FILE_PAGE) * FILE_PAGE)
+          void goToFile($, path)
+        }
+        const setOpen = async (paths: string[]) => {
+          await update($, openPaths, () => paths)
+          if (only) await update($, focused, () => null)
         }
         const viewButton = (to: DiffView, label: string) => (
           <Button key={`view-${to}`} plain dimColor={view !== to} onPress={() => update($, diffView, () => to)}>
@@ -725,6 +760,7 @@ export const register: Register = on => {
 
         // フォルダのツリー。段は │ で下げる（空白や余白で下げると、画面によって詰められる）。
         // フォルダを押すと畳み、ファイルを押すとその差分へ飛ぶ。開いているファイルは太字。
+        // 増減は、0 でないほうだけを出す（足しただけのファイルに −0 を付けない）。
         const guide = (depth: number) => (depth > 0 ? <Text dimColor>{'│ '.repeat(depth)}</Text> : '')
         const tree = (
           <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
@@ -741,9 +777,9 @@ export const register: Register = on => {
                   <Text color={(FILE_MARK[row.file.status] ?? MODIFIED_MARK).color}>
                     {(FILE_MARK[row.file.status] ?? MODIFIED_MARK).mark}
                   </Text>{' '}
-                  {opened.has(row.path) ? <Text bold>{row.name}</Text> : row.name}{' '}
-                  <Text color="diffAdded">+{row.file.additions}</Text>{' '}
-                  <Text color="diffRemoved">−{row.file.deletions}</Text>
+                  {opened.has(row.path) ? <Text bold>{row.name}</Text> : row.name}
+                  {row.file.additions > 0 ? <Text color="diffAdded"> +{row.file.additions}</Text> : ''}
+                  {row.file.deletions > 0 ? <Text color="diffRemoved"> −{row.file.deletions}</Text> : ''}
                 </Button>
               ),
             )}
@@ -760,9 +796,9 @@ export const register: Register = on => {
           const button = (
             <Button key={`file:${file.path}`} plain onPress={() => toggle(file.path)}>
               {isOpen ? '▾' : '▸'} {dir !== '' ? <Text dimColor>{dir}</Text> : ''}
-              <Text bold>{baseName(file.path)}</Text>{' '}
-              <Text color="diffAdded">+{file.additions}</Text>{' '}
-              <Text color="diffRemoved">−{file.deletions}</Text>{' '}
+              <Text bold>{baseName(file.path)}</Text>
+              {file.additions > 0 ? <Text color="diffAdded"> +{file.additions}</Text> : ''}
+              {file.deletions > 0 ? <Text color="diffRemoved"> −{file.deletions}</Text> : ''}{' '}
               {blocks.added > 0 ? <Text color="diffAdded">{'■'.repeat(blocks.added)}</Text> : ''}
               {blocks.removed > 0 ? <Text color="diffRemoved">{'■'.repeat(blocks.removed)}</Text> : ''}
               {blocks.neutral > 0 ? <Text dimColor>{'□'.repeat(blocks.neutral)}</Text> : ''}
@@ -801,7 +837,7 @@ export const register: Register = on => {
             // 長い差分の下からは、ツリーが見えない。戻る道と、畳む道を置く。
             Math.min(total, shown) >= FOOT_ROWS && (
               <Box flexDirection="row" gap={2}>
-                <Button key={`top:${file.path}`} plain dimColor onPress={() => reveal($, 'start')}>
+                <Button key={`top:${file.path}`} plain dimColor onPress={() => void reveal($, 'start')}>
                   ↑ ツリーへ
                 </Button>
                 <Button key={`close:${file.path}`} plain dimColor onPress={() => toggle(file.path)}>
@@ -811,7 +847,7 @@ export const register: Register = on => {
             ),
           ]
         }
-        const listed = ordered.slice(0, limit)
+        const listed = only ? [only] : ordered.slice(0, limit)
         return [
           <Box flexDirection="row" gap={1} marginTop={1}>
             <Text>{state.files.length} ファイル</Text>
@@ -824,10 +860,15 @@ export const register: Register = on => {
             {viewButton('unified', 'まとめて出す')}
           </Box>,
           <Box flexDirection="row" gap={2}>
-            <Button key="open-all" plain dimColor onPress={() => update($, openPaths, () => listed.map(f => f.path))}>
+            <Button
+              key="open-all"
+              plain
+              dimColor
+              onPress={() => setOpen(ordered.slice(0, limit).map(file => file.path))}
+            >
               すべて開く
             </Button>
-            <Button key="close-all" plain dimColor onPress={() => update($, openPaths, () => [])}>
+            <Button key="close-all" plain dimColor onPress={() => setOpen([])}>
               すべて閉じる
             </Button>
             <Button key="toggle-tree" plain dimColor onPress={() => update($, isTreeHidden, hidden => !hidden)}>
@@ -836,8 +877,16 @@ export const register: Register = on => {
           </Box>,
           state.isListCut && <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>,
           isTreeShown && tree,
+          only !== undefined && (
+            <Box flexDirection="row" gap={2}>
+              <Text dimColor>ツリーで選んだファイルだけを出しています</Text>
+              <Button key="show-all" plain onPress={() => update($, focused, () => null)}>
+                すべて出す（{ordered.length} ファイル）
+              </Button>
+            </Box>
+          ),
           ...listed.flatMap(fileItems),
-          ordered.length > limit && (
+          only === undefined && ordered.length > limit && (
             <Button key="more-files" plain onPress={() => update($, fileLimit, n => n + FILE_PAGE)}>
               ほか {ordered.length - limit} ファイル（{FILE_PAGE} 件ずつ出す）
             </Button>

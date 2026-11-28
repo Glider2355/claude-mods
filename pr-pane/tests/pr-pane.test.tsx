@@ -174,10 +174,10 @@ test('差分タブの上にフォルダのツリーを出し、フォルダを�
     '▾ pkg/app',
     '│ ▾ src',
     '│ │ ▾ util',
-    '│ │ │ + new.ts +2 −0',
+    '│ │ │ + new.ts +2',
     '│ │ ● main.ts +3 −1',
     '│ ▾ test',
-    '│ │ − main.test.ts +0 −4',
+    '│ │ − main.test.ts −4',
     '● README.md +1 −1',
   ])
   // 下の差分も、ツリーと同じ順に並ぶ。
@@ -186,16 +186,27 @@ test('差分タブの上にフォルダのツリーを出し、フォルダを�
   expect((await ui.find({ key: 'file:pkg/app/src/main.ts' }))?.text).toBe('▾ pkg/app/src/main.ts +3 −1 ■■■■□')
 
   await ui.press({ key: 'dir:pkg/app/src' })
-  expect(await labels()).toEqual(['▾ pkg/app', '│ ▸ src 2 ファイル', '│ ▾ test', '│ │ − main.test.ts +0 −4', '● README.md +1 −1'])
+  expect(await labels()).toEqual(['▾ pkg/app', '│ ▸ src 2 ファイル', '│ ▾ test', '│ │ − main.test.ts −4', '● README.md +1 −1'])
   await ui.press({ key: 'dir:pkg/app/src' })
 
-  // 畳んだファイルをツリーから押すと、開く（見出しまで動かすのは画面の仕事。テストのエンジンには
-  // 動かす相手がいないので、動かせなくても開くことを見る）。
+  // 畳んだファイルをツリーから押すと、開いて、その見出しまで動かす。テストのエンジンは見出しの
+  // 場所を知らず動かせないので、動かせない画面の出し方になる: 選んだファイルだけを出す。
+  const fileHeads = async () => (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('file:')).map(b => b.props.key)
   await ui.press({ key: 'close-all' })
   expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeUndefined()
   await ui.press({ key: 'tree:pkg/app/src/main.ts' })
   expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^1 \+ x$/ })).toBeUndefined()
+  for (let i = 0; i < 200 && !(await ui.find({ key: 'show-all' })); i++) await new Promise(resolve => later(resolve, 5))
+  expect(await fileHeads()).toEqual(['file:pkg/app/src/main.ts'])
+  // 別のファイルを押すと、そのファイルに替わる。「すべて出す」で全部のファイルに戻る。
+  await ui.press({ key: 'tree:README.md' })
+  expect(await fileHeads()).toEqual(['file:README.md'])
+  expect(await ui.find({ type: 'Text', text: /^1 \+ new$/ })).toBeDefined()
+  await ui.press({ key: 'show-all' })
+  expect((await fileHeads()).length).toBe(4)
+  expect(await ui.find({ key: 'show-all' })).toBeUndefined()
+  await ui.press({ key: 'file:README.md' })
   // 開いているファイルは、ツリーで太字になる。
   const bold = (await ui.findAll({ type: 'Text' })).filter(text => text.props.bold && text.text === 'main.ts')
   expect(bold.length).toBe(2)

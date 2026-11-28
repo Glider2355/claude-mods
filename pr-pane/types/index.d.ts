@@ -87,6 +87,8 @@ declare module 'claude-code' {
       // 差分のツリーで畳んだフォルダ（ツリーの行の path）。無いフォルダは開いている。
       closedDirs: Shaped<string[]>
       isTreeHidden: Shaped<boolean>
+      // 見出しまで動かせない画面で、ツリーから選んだファイルの道。null なら全部のファイルを出す。
+      focused: Shaped<string | null>
       list: Shaped<PrList>
       // null は「今のブランチの PR」。一覧で選んだら番号が入る。
       selected: Shaped<number | null>
