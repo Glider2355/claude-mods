@@ -29,6 +29,18 @@ async function mountReady($: Parameters<TestBody>[0], surface: Surface) {
   return ui
 }
 
+type Node = { type: string; props?: Record<string, unknown>; children?: (Node | string)[] }
+const flat = (node: Node | string): string => (typeof node === 'string' ? node : (node.children ?? []).map(flat).join(''))
+
+// 一覧タブの 1 件の上の行（横並びの Box）を、上から順に。印はボタンの外の Text、押せるのは番号と題。
+async function listRows(ui: Awaited<ReturnType<typeof mountReady>>) {
+  const boxes = (await ui.findAll({ type: 'Box' })) as unknown as Node[]
+  return boxes
+    .filter(box => (box.children ?? []).some(c => typeof c !== 'string' && c.type === 'Button' && String(c.props?.key).startsWith('pr:')))
+    .map(box => (box.children ?? []).filter((c): c is Node => typeof c !== 'string'))
+}
+const rowText = (row: Node[]) => row.map(flat).join(' ')
+
 const PR_JSON = JSON.stringify({
   number: 42,
   title: 'チャプターの一覧を直す',
@@ -108,13 +120,13 @@ const FILE_LINES = [
 
 const ghWithFiles = (argv: readonly string[]) => (argv[1] === 'api' ? ran(0, FILE_LINES) : ran(0, PR_JSON))
 
-test('説明タブは PR の本文を、テンプレートのコメントを除いて出す', async ($, on) => {
+test('概要は、状態と CI の下に PR の本文を、テンプレートのコメントを除いて出す', async ($, on) => {
   engine(on, () => ran(0, PR_JSON))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await mountReady($, surface)
-    await ui.press({ key: 'tab-body' })
+    expect(await ui.find({ type: 'Text', text: /^CI / })).toBeDefined()
     const md = await ui.find({ type: 'Markdown' })
     expect(md?.text).toContain('一覧の並びを直した')
     expect(md?.text).not.toContain('テンプレート')
@@ -122,7 +134,43 @@ test('説明タブは PR の本文を、テンプレートのコメントを除�
   }
 })
 
-test('差分タブはファイルを並べ、押したファイルの差分を開く', async ($, on) => {
+test('上のタブは PR・Issue・担当の 3 つ。概要と差分は、PR を選んだ先に出す', async ($, on) => {
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, LIST_JSON)
+    if (argv[1] === 'api') return ran(0, FILE_LINES)
+    return ran(0, PR_JSON)
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  const tabs = async () => (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('tab-')).map(b => b.text)
+  // 初めは、今のブランチの PR の概要。上のタブは PR を選んだままに見せる。
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '[概要]', '差分'])
+  expect(await ui.find({ type: 'Link', text: /#42/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-diff' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '概要', '[差分]'])
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+
+  // 一覧には、PR の見出しも、概要・差分のタブも出さない。
+  await ui.press({ key: 'back-list' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当'])
+  expect(await ui.find({ type: 'Link', text: /#42/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /開いている PR 2 件/ })).toBeDefined()
+
+  // 一覧で PR を押すと、その PR の概要が開く。上の PR を押すと一覧に戻る。
+  await ui.press({ key: 'pr:42' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '[概要]', '差分'])
+  await ui.press({ key: 'tab-list' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当'])
+
+  await ui.press({ key: 'tab-issues' })
+  expect((await tabs()).slice(0, 3)).toEqual(['PR', '[Issue]', '担当'])
+  await ui.unmount()
+})
+
+test('差分タブはファイルを並べ、差分のあるファイルを初めから開き、見出しを押すと畳む', async ($, on) => {
   engine(on, ghWithFiles)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
@@ -130,22 +178,124 @@ test('差分タブはファイルを並べ、押したファイルの差分を�
     const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
     expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+    // 左右の表示では Code を使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
 
+    // 差分のある src/a.ts は初めから開いている。バイナリの img/b.png は畳んだまま。
     await ui.press({ key: 'view-unified' })
-    await ui.press({ key: 'file:src/a.ts' })
     expect((await ui.find({ type: 'Code' }))?.text).toContain('+new')
+    expect(await ui.find({ type: 'Text', text: /バイナリ/ })).toBeUndefined()
 
     await ui.press({ key: 'file:img/b.png' })
     expect(await ui.find({ type: 'Text', text: /バイナリ/ })).toBeDefined()
 
     await ui.press({ key: 'file:src/a.ts' })
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
+
+    // 次の画面のために、初めの状態に戻す。
+    await ui.press({ key: 'file:src/a.ts' })
     await ui.press({ key: 'file:img/b.png' })
     await ui.press({ key: 'view-split' })
     await ui.press({ key: 'tab-summary' })
     await ui.unmount()
   }
+})
+
+const TREE_LINES = [
+  ['pkg/app/src/main.ts', 'modified', 3, 1, '@@ -1,1 +1,1 @@\n-a\n+b'],
+  ['pkg/app/src/util/new.ts', 'added', 2, 0, '@@ -0,0 +1,2 @@\n+x\n+y'],
+  ['pkg/app/test/main.test.ts', 'removed', 0, 4, '@@ -1,1 +0,0 @@\n-gone'],
+  ['README.md', 'modified', 1, 1, '@@ -1,1 +1,1 @@\n-old\n+new'],
+]
+  .map(([path, status, additions, deletions, patch]) => JSON.stringify({ path, status, additions, deletions, patch, cut: false }))
+  .join('\n')
+
+test('差分タブの上にフォルダのツリーを出し、フォルダを畳め、ファイルを押すとその差分へ飛ぶ', async ($, on) => {
+  engine(on, argv => (argv[1] === 'api' ? ran(0, TREE_LINES) : ran(0, PR_JSON)))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  // ツリーの 1 行は横並びの Box。中の要素の文字を、空白でつないで読む。
+  type Drawn = { type: string; props?: Record<string, unknown>; children?: (Drawn | string)[] }
+  const textOf = (node: Drawn | string): string =>
+    typeof node === 'string' ? node : (node.children ?? []).map(textOf).join('')
+  const isTreeButton = (node: Drawn | string) =>
+    typeof node !== 'string' && node.type === 'Button' && /^(dir|tree):/.test(String(node.props?.key))
+  const treeBoxes = async () =>
+    ((await ui.findAll({ type: 'Box' })) as unknown as Drawn[]).filter(box => (box.children ?? []).some(isTreeButton))
+  const labels = async () => (await treeBoxes()).map(box => (box.children ?? []).map(textOf).join(' '))
+  // 中がフォルダ 1 つだけのフォルダはつなげる。フォルダが先、ファイルが後。段は │ で下げる。
+  expect(await labels()).toEqual([
+    '▾ pkg/app',
+    '│ ▾ src',
+    '│ │ ▾ util',
+    '│ │ │ + new.ts +2',
+    '│ │ ● main.ts +3 −1',
+    '│ ▾ test',
+    '│ │ − main.test.ts −4',
+    '● README.md +1 −1',
+  ])
+  // 印と増減は、ボタンの外の Text に色を付けて置く（アプリはボタンの中の Text に色を付けない）。
+  const mainRow = (await treeBoxes()).find(box => (box.children ?? []).some(c => textOf(c) === 'main.ts'))
+  expect((mainRow?.children ?? []).map(c => (typeof c === 'string' ? 'string' : [c.type, c.props?.color ?? null, textOf(c)]))).toEqual([
+    ['Text', null, '│ │'],
+    ['Text', 'warning', '●'],
+    ['Button', null, 'main.ts'],
+    ['Text', 'diffAdded', '+3'],
+    ['Text', 'diffRemoved', '−1'],
+  ])
+  // 下の差分も、ツリーと同じ順に並ぶ。
+  const heads = (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('file:')).map(b => b.props.key)
+  expect(heads).toEqual(['file:pkg/app/src/util/new.ts', 'file:pkg/app/src/main.ts', 'file:pkg/app/test/main.test.ts', 'file:README.md'])
+  // 見出しも同じ。押せるのは道だけで、増減と升（■■■■□）は色の付いた Text。
+  expect((await ui.find({ key: 'file:pkg/app/src/main.ts' }))?.text).toBe('▾ pkg/app/src/main.ts')
+  const headRow = ((await ui.findAll({ type: 'Box' })) as unknown as Drawn[]).find(box =>
+    (box.children ?? []).some(c => typeof c !== 'string' && c.props?.key === 'file:pkg/app/src/main.ts'),
+  )
+  expect((headRow?.children ?? []).map(textOf).join(' ')).toBe('▾ pkg/app/src/main.ts +3 −1 ■■■■□')
+  const colored = (await ui.findAll({ type: 'Text' })).filter(text => /^[■□]+$/.test(text.text)).slice(0, 3)
+  expect(colored.map(text => [text.text, text.props.color ?? null])).toEqual([['■■', 'diffAdded'], ['□□□', null], ['■■■', 'diffAdded']])
+
+  await ui.press({ key: 'dir:pkg/app/src' })
+  expect(await labels()).toEqual(['▾ pkg/app', '│ ▸ src 2 ファイル', '│ ▾ test', '│ │ − main.test.ts −4', '● README.md +1 −1'])
+  await ui.press({ key: 'dir:pkg/app/src' })
+
+  // 畳んだファイルをツリーから押すと、開いて、その見出しまで動かす。テストのエンジンは見出しの
+  // 場所を知らず動かせないので、動かせない画面の出し方になる: 選んだファイルだけを出す。
+  const fileHeads = async () => (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('file:')).map(b => b.props.key)
+  await ui.press({ key: 'close-all' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeUndefined()
+  await ui.press({ key: 'tree:pkg/app/src/main.ts' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^1 \+ x$/ })).toBeUndefined()
+  for (let i = 0; i < 200 && !(await ui.find({ key: 'show-all' })); i++) await new Promise(resolve => later(resolve, 5))
+  expect(await fileHeads()).toEqual(['file:pkg/app/src/main.ts'])
+  // 別のファイルを押すと、そのファイルに替わる。「すべて出す」で全部のファイルに戻る。
+  await ui.press({ key: 'tree:README.md' })
+  expect(await fileHeads()).toEqual(['file:README.md'])
+  expect(await ui.find({ type: 'Text', text: /^1 \+ new$/ })).toBeDefined()
+  await ui.press({ key: 'show-all' })
+  expect((await fileHeads()).length).toBe(4)
+  expect(await ui.find({ key: 'show-all' })).toBeUndefined()
+  await ui.press({ key: 'file:README.md' })
+  // 開いているファイルは、ツリーで太字になる。
+  const bold = (await ui.findAll({ type: 'Text' })).filter(text => text.props.bold && text.text === 'main.ts')
+  expect(bold.length).toBe(2)
+  // もう一度押しても閉じない（ツリーは飛ぶだけ。畳むのは見出し）。
+  await ui.press({ key: 'tree:pkg/app/src/main.ts' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeDefined()
+
+  await ui.press({ key: 'open-all' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ x$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^1 - gone$/ })).toBeDefined()
+
+  await ui.press({ key: 'toggle-tree' })
+  expect(await labels()).toEqual([])
+  expect(await ui.find({ key: 'file:README.md' })).toBeDefined()
+  await ui.press({ key: 'toggle-tree' })
+  expect((await labels()).length).toBe(8)
+  await ui.unmount()
 })
 
 test('差分の出力が切れたら、切れた最後の行を捨てて一部だと知らせる', async ($, on) => {
@@ -170,7 +320,6 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
-    await ui.press({ key: 'file:src/a.ts' })
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
     // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
@@ -190,7 +339,6 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
       ['1 - old', 'diffRemovedDimmed', true],
       ['1 + new', 'diffAddedDimmed', true],
     ])
-    await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
 })
@@ -284,11 +432,14 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
   expect(await ui.find({ type: 'Text', text: /マージできる/ })).toBeDefined()
 
   await ui.press({ key: 'tab-diff' })
-  await ui.press({ key: 'file:src/a.ts' })
   expect((await ui.find({ type: 'Text', text: /^1 \+ new$/ }))?.text).toBe('1 + new')
 
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
+  // MCP の一覧には CI が無いので、PR ごとにチェックを取って印を付ける。
+  // 今のブランチの PR なので、● と ★ も付く。
+  expect((await listRows(ui)).map(rowText)).toEqual(['● ★ ✓ #42 チャプターの一覧を直す'])
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · CI 1✓ 0✗ 0…$/ })).toBeDefined()
   expect(calls).toContain('pull_request_read:get_files')
   await ui.unmount()
 })
@@ -314,8 +465,17 @@ test('このセッションで gh pr create した PR と今のブランチの P
   await ui.press({ key: 'tab-list' })
   // 作った #7 と、今のブランチ（fix/chapters）の #42 が、このセッションが扱っている PR。
   expect(await ui.find({ type: 'Text', text: /★ このセッション 2 件/ })).toBeDefined()
-  const buttons = await ui.findAll({ type: 'Button', text: /#\d+/ })
-  expect(buttons.map(b => b.text).join(' ')).toMatch(/★.*#42.*★.*#7/)
+  const rows = await listRows(ui)
+  // ★ と CI の印は色の付いた Text でボタンの外に置く（アプリはボタンの中の Text に色を付けない）。
+  // 今出している PR（#42）には ● が付く。チェックの無い PR（#7）には CI の印を出さない。
+  expect(rows.map(rowText)).toEqual(['● ★ ✗ #42 チャプターの一覧を直す', '★ #7 別の PR'])
+  expect(rows.map(row => row.map(one => [one.type, one.props?.color ?? null]))).toEqual([
+    [['Text', null], ['Text', 'claude'], ['Text', 'error'], ['Button', null]],
+    [['Text', 'claude'], ['Button', null]],
+  ])
+  // 下の行に、チェックの結果ごとの数を出す。
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · 承認済み · CI 0✓ 1✗ 0…$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Draft · bob · feat\/other$/ })).toBeDefined()
 
   await ui.press({ key: 'pr:7' })
   expect(await ui.find({ type: 'Text', text: /★ このセッションが扱っている PR/ })).toBeDefined()
@@ -332,7 +492,7 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
       return ran(0, JSON.stringify({ check_runs: [{ name: 'Unit', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/o/r/runs/1' }] }))
     }
     if (path.includes('/pulls?state=open')) {
-      return ran(0, JSON.stringify({ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: 'fix/chapters', user: 'alice' }))
+      return ran(0, JSON.stringify({ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: 'fix/chapters', sha: 'abc', user: 'alice' }))
     }
     if (path.includes('/files')) return ran(0, FILE_LINES)
     return ran(0, JSON.stringify({
@@ -347,6 +507,12 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 0✓ 1✗ 0… 0–')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters/ })).toBeDefined()
+  // REST の一覧にも CI が無い。head のコミットのチェックを取って、失敗の ✗ を赤で出す。
+  const rows = await listRows(ui)
+  expect(rows.map(rowText)).toEqual(['● ★ ✗ #42 チャプターの一覧を直す'])
+  expect(rows[0]?.map(one => one.props?.color ?? null)).toEqual([null, 'claude', 'error', null])
+  expect(await ui.find({ type: 'Text', text: /CI 0✓ 1✗ 0…$/ })).toBeDefined()
+  await ui.press({ key: 'pr:42' })
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
@@ -391,8 +557,10 @@ test('子セッション（サブエージェントか create_session で作っ�
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /◆ 子セッション 3 件/ })).toBeDefined()
-  const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
-  expect(buttons.slice(0, 3).every(text => text.includes('◆'))).toBe(true)
+  const rows = await listRows(ui)
+  const buttons = rows.map(rowText)
+  expect(buttons.slice(0, 3).every(text => text.startsWith('◆ '))).toBe(true)
+  expect(rows.slice(0, 3).every(row => row[0]?.type === 'Text' && row[0].props?.color === 'suggestion')).toBe(true)
   expect(buttons.slice(0, 3).join(' ')).toMatch(/#10.*#9.*#8/)
   // 本文に親のセッションの URL があるだけの PR は、扱うところを見ていないので印を付けない。
   expect(buttons.slice(3).join(' ')).toMatch(/#11.*#7/)
@@ -413,7 +581,6 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
   {
     const ui = await mountReady($, 'desktop')
     await ui.press({ key: 'tab-diff' })
-    await ui.press({ key: 'file:big.ts' })
     // @@ の 1 行と、足した 119 行。
     expect(await ui.find({ type: 'Text', text: /^119 \+ line 119$/ })).toBeDefined()
     // 番号は左に寄せて右を埋める。行頭に空白を置かない（アプリは色の付いた行で行頭の空白を詰める）。
@@ -427,7 +594,10 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
     await ui.press({ key: 'view-unified' })
     expect((await ui.find({ type: 'Code' }))?.text).toContain('+line 150')
     await ui.press({ key: 'view-split' })
-    await ui.press({ key: 'file:big.ts' })
+    // 長い差分の下には、ツリーへ戻る道と畳む道がある。
+    expect(await ui.find({ key: 'top:big.ts' })).toBeDefined()
+    await ui.press({ key: 'close:big.ts' })
+    expect(await ui.find({ type: 'Text', text: /line 1$/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -443,8 +613,8 @@ test('環境は読まない（読めない・答えないエンジンでペイ�
 
   const ui = await mountReady($, 'desktop')
   expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42')
-  await ui.press({ key: 'tab-list' })
   await ui.press({ key: 'tab-diff' })
+  await ui.press({ key: 'tab-list' })
   expect(reads).toBe(0)
   await ui.unmount()
 })
@@ -455,7 +625,6 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-diff' })
-  await ui.press({ key: 'file:src/a.ts' })
   type Drawn = { type: string; children?: (Drawn | string)[] }
   // いちばん外の箱を 0 段目として、文字を持つ要素の深さを測る。
   const depthOf = (node: Drawn | string, text: RegExp, depth = 0): number => {
@@ -468,6 +637,11 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
   expect(depthOf(tree, /^1 - old$/)).toBe(3)
   expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
   expect(depthOf(tree, /^@@ /)).toBe(1)
+  // ツリーの行は Box（1）→ 行の Box（2）→ ボタン（3）。開いたファイルの太字の名前だけ 4 段目。
+  // 一覧タブのボタンの中の文字（5 段目）より浅い。
+  expect(depthOf(tree, /^a\.ts$/)).toBe(4)
+  expect(depthOf(tree, /^▾ /)).toBe(3)
+  expect(depthOf(tree, /^●$/)).toBe(3)
   await ui.press({ key: 'view-unified' })
   const code = (await ui.drawn()) as unknown as Drawn
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)

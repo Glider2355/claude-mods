@@ -87,6 +87,7 @@ const pr = (number: number, head: string, sessions: string[], closes: number[]):
   isDraft: false,
   reviewDecision: '',
   ci: 'none',
+  checks: { success: 0, failure: 0, pending: 0, skipped: 0 },
   sessions,
   closes,
 })

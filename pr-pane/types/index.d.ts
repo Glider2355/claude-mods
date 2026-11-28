@@ -2,6 +2,9 @@ export type PrCheckResult = 'success' | 'failure' | 'pending' | 'skipped'
 
 export type PrCheck = { name: string; result: PrCheckResult; url?: string }
 
+// チェックの結果ごとの数。
+export type PrCheckCounts = Record<PrCheckResult, number>
+
 export type PrInfo = {
   number: number
   title: string
@@ -26,7 +29,8 @@ export type PrSnapshot =
   | { kind: 'error'; message: string; fetchedAt: number }
   | { kind: 'ok'; pr: PrInfo; fetchedAt: number }
 
-export type PrTab = 'list' | 'issues' | 'sessions' | 'summary' | 'body' | 'diff'
+// list・issues・sessions は上のタブ。summary（状態・CI・説明）と diff は、PR を 1 つ選んだ先のタブ。
+export type PrTab = 'list' | 'issues' | 'sessions' | 'summary' | 'diff'
 
 export type PrFile = {
   path: string
@@ -58,7 +62,9 @@ export type PrListItem = {
   author: string
   isDraft: boolean
   reviewDecision: string
+  // チェックをまとめた 1 つの結果。チェックが無いか、取っていなければ 'none'。
   ci: PrCheckResult | 'none'
+  checks: PrCheckCounts
   // 本文に書かれた Claude Code のセッションの ID（session_ を除いた形）。
   sessions: string[]
   // 本文の「Closes #12」の番号。前の版が残した一覧には無い。
@@ -126,6 +132,11 @@ declare module 'claude-code' {
       fileLimit: Shaped<number>
       // 開いたファイルごとの、出す行の数。無いファイルは ROW_PAGE 行。
       rowLimits: Shaped<Record<string, number>>
+      // 差分のツリーで畳んだフォルダ（ツリーの行の path）。無いフォルダは開いている。
+      closedDirs: Shaped<string[]>
+      isTreeHidden: Shaped<boolean>
+      // 見出しまで動かせない画面で、ツリーから選んだファイルの道。null なら全部のファイルを出す。
+      focused: Shaped<string | null>
       list: Shaped<PrList>
       // null は「今のブランチの PR」。一覧で選んだら番号が入る。
       selected: Shaped<number | null>
