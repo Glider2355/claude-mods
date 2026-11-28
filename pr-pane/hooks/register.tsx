@@ -13,8 +13,6 @@ import type {
   PrTab,
 } from '../types'
 import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
-import { highlight } from './highlight'
-import type { TokenKind } from './highlight'
 import { cutPatch, splitRows } from './split'
 import type { Side, SplitRow } from './split'
 
@@ -254,19 +252,6 @@ const TAB_LABEL: Record<PrTab, string> = {
   body: '説明',
   diff: '差分',
 }
-
-// 言語の色。テーマの色の名前で付けるので、明るいテーマでも暗いテーマでも読める。
-// コメントは色でなく薄くする。
-const TOKEN_COLOR: Record<Exclude<TokenKind, 'comment'>, string> = {
-  keyword: 'claude',
-  string: 'success',
-  number: 'warning',
-  type: 'suggestion',
-}
-
-// 行の番号の桁を揃える詰め物。アプリは行頭のふつうの空白を詰めることがあり、地の色の付いた行
-// だけ 1 字ずれて見えたので、詰められない空白にする。
-const NBSP = '\u00a0'
 
 const SIDE_MARK: Record<Side['kind'], string> = { context: ' ', removed: '-', added: '+', empty: ' ' }
 
@@ -599,28 +584,24 @@ export const register: Register = on => {
       // 左に前、右に後。1 行を横並びの Box にし、左右の半分を幅 50% ずつの Box に入れる。
       // 空白で桁を埋めて揃えるやり方は、端末でしか揃わない（アプリは桁の数え方が違い、
       // 行が端で切れて右が見えなくなる）。半分ずつの Box なら、どの画面でも左右に並ぶ。
-      // 消した行は赤、足した行は緑の地にする。アプリの Code は言語の色と差分の色を同時に
-      // 出せないので、言語の色は行を自分で切り分けて、Text の中の Text で付ける。
-      const splitPatch = (rows: SplitRow[], path: string): JSX.Element[] => {
+      // 消した行は赤、足した行は緑の地にする。
+      //
+      // 半分の中は「等幅の Text 1 つに、ただの文字列 1 つ」だけにする。これはアプリの画面で
+      // 描かれると確かめた形。Text の中に Text を入れて言語の色を付けた版は、アプリで行が
+      // 出なかった（アプリの Code も、言語の色と差分の色を同時には出せない）。言語の色は
+      // 「まとめて出す」に任せる。
+      const splitPatch = (rows: SplitRow[]): JSX.Element[] => {
         const maxNo = rows.reduce(
           (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
           0,
         )
         const noWidth = String(maxNo).length
+        // 番号は左に寄せ、右を空白で埋める。アプリは地の色の付いた行で行頭の空白を詰めるので、
+        // 行頭に空白を置くと、足した行・消した行だけ 1 字ずれる。
         const side = (one: Side) => (
           <Box width="50%" flexShrink={1}>
             <Text mono wrap="truncate-end" backgroundColor={SIDE_BACKGROUND[one.kind]}>
-              <Text dimColor>{(one.no === null ? '' : String(one.no)).padStart(noWidth, NBSP)}</Text>
-              {` ${SIDE_MARK[one.kind]} `}
-              {highlight(one.text.replace(/\t/g, '  '), path).map(token =>
-                token.kind === undefined ? (
-                  token.text
-                ) : token.kind === 'comment' ? (
-                  <Text dimColor>{token.text}</Text>
-                ) : (
-                  <Text color={TOKEN_COLOR[token.kind]}>{token.text}</Text>
-                ),
-              )}
+              {`${(one.no === null ? '' : String(one.no)).padEnd(noWidth)} ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
             </Text>
           </Box>
         )
@@ -697,7 +678,7 @@ export const register: Register = on => {
           return [
             head,
             ...(view === 'split'
-              ? splitPatch(rows.slice(0, shown), file.path)
+              ? splitPatch(rows.slice(0, shown))
               : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
             rest > 0 && (
               <Button

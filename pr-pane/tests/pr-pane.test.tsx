@@ -174,17 +174,14 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
     // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
-    // 半分は 1 つの Text。その中に、行の番号と、言語の色を付けた字を Text で入れる。
+    // 半分は「Text 1 つに文字列 1 つ」だけ。アプリの画面で描かれると確かめた形。
     const row = (await ui.findAll({ type: 'Box' })).find(box => box.props.flexDirection === 'row' && /old/.test(box.text))
     type Drawn = { type: string; children: (Drawn | string)[] }
     const halvesOfRow = (row?.children ?? []) as Drawn[]
     expect(halvesOfRow.map(half => half.type)).toEqual(['Box', 'Box'])
     for (const half of halvesOfRow) {
       const inner = half.children as Drawn[]
-      expect(inner.map(one => one.type)).toEqual(['Text'])
-      // Text の中の Text は 1 段だけ（その中にさらに Text を入れない）。
-      const spans = (inner[0]?.children ?? []).filter((c): c is Drawn => typeof c !== 'string')
-      expect(spans.every(span => span.type === 'Text' && span.children.every(c => typeof c === 'string'))).toBe(true)
+      expect(inner.map(one => [one.type, one.children.length, typeof one.children[0]])).toEqual([['Text', 1, 'string']])
     }
     // 等幅と地の色は Text に付ける（Box の mono は古いエンジンに無い）。
     expect((await ui.findAll({ type: 'Box' })).some(box => 'mono' in box.props)).toBe(false)
@@ -193,9 +190,6 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
       ['1 - old', 'diffRemovedDimmed', true],
       ['1 + new', 'diffAddedDimmed', true],
     ])
-    // 言語の色。src/a.ts の new は言葉なので色が付き、old はただの名前なので付かない。
-    const coloured = (await ui.findAll({ type: 'Text' })).filter(text => text.props.color === 'claude')
-    expect(coloured.map(text => text.text)).toEqual(['new'])
     await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
@@ -423,6 +417,8 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
     await ui.press({ key: 'file:big.ts' })
     // @@ の 1 行と、足した 119 行。
     expect(await ui.find({ type: 'Text', text: /^119 \+ line 119$/ })).toBeDefined()
+    // 番号は左に寄せて右を埋める。行頭に空白を置かない（アプリは色の付いた行で行頭の空白を詰める）。
+    expect(await ui.find({ type: 'Text', text: /^1   \+ line 1$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /line 120$/ })).toBeUndefined()
     expect((await ui.find({ key: 'more-rows:big.ts' }))?.text).toContain('ほか 31 行')
     await ui.press({ key: 'more-rows:big.ts' })
@@ -470,9 +466,8 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
     return Math.max(-1, ...(node.children ?? []).map(child => depthOf(child, text, depth + 1)))
   }
   const tree = (await ui.drawn()) as unknown as Drawn
-  // 行の Text は 3 段目。その中の、番号や色の付いた字の Text は 4 段目（見本では 5 段目まで描かれた）。
-  expect(depthOf(tree, /^ - old$/)).toBe(3)
-  expect(depthOf(tree, /^new$/)).toBe(4)
+  expect(depthOf(tree, /^1 - old$/)).toBe(3)
+  expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
   expect(depthOf(tree, /^@@ /)).toBe(1)
   await ui.press({ key: 'view-unified' })
   const code = (await ui.drawn()) as unknown as Drawn

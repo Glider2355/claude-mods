@@ -1,7 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
 import { createdPrs, parseRemote, sessionIds } from '../hooks/github'
-import { highlight } from '../hooks/highlight'
 import { cutPatch, splitRows } from '../hooks/split'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
@@ -45,48 +44,4 @@ test('patch を途中で切ったら、最後の hunk の行数を残した行�
     left: { no: 11, text: 'd', kind: 'removed' },
     right: { no: null, text: '', kind: 'empty' },
   })
-})
-
-test('言語の色のために 1 行を切り分ける。切り分けた字をつなぐと元の行に戻る', () => {
-  const kinds = (line: string, path: string) => highlight(line, path).map(t => [t.text, t.kind ?? ''])
-  expect(kinds("  const total = sum(a, 1) // 合計 'x'", 'src/a.ts')).toEqual([
-    ['  ', ''],
-    ['const', 'keyword'],
-    [' total = sum(a, ', ''],
-    ['1', 'number'],
-    [') ', ''],
-    ["// 合計 'x'", 'comment'],
-  ])
-  expect(kinds('return rows.map(row => <Text mono wrap="truncate-end">)', 'a.tsx')).toEqual([
-    ['return', 'keyword'],
-    [' rows.map(row => <', ''],
-    ['Text', 'type'],
-    [' mono wrap=', ''],
-    ['"truncate-end"', 'string'],
-    ['>)', ''],
-  ])
-  expect(kinds('  name: "pr-pane" # 名前', 'a.yml')).toEqual([
-    ['  name: ', ''],
-    ['"pr-pane"', 'string'],
-    [' ', ''],
-    ['# 名前', 'comment'],
-  ])
-  expect(kinds('## 見出し', 'README.md')).toEqual([['## 見出し', 'keyword']])
-  expect(kinds('`gh pr` を使う', 'README.md')).toEqual([
-    ['`gh pr`', 'string'],
-    [' を使う', ''],
-  ])
-  // 知らない拡張子は色を付けない。閉じていない文字列は行の終わりまで。
-  expect(kinds('const a = 1', 'a.unknownext')).toEqual([['const a = 1', '']])
-  expect(kinds('x = "abc', 'a.py')).toEqual([
-    ['x = ', ''],
-    ['"abc', 'string'],
-  ])
-  for (const [line, path] of [
-    ["if (a.b_c1 === 0x1f && s !== 'it\\'s') { /* x */ y() }", 'a.ts'],
-    ['SELECT id FROM users WHERE name = \'a\' -- 絞る', 'q.sql'],
-    ['<div class="a"><!-- c --></div>', 'a.html'],
-  ] as const) {
-    expect(highlight(line, path).map(t => t.text).join('')).toBe(line)
-  }
 })
