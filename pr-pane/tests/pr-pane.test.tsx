@@ -447,3 +447,28 @@ test('環境は読まない（読めない・答えないエンジンでペイ�
   expect(reads).toBe(0)
   await ui.unmount()
 })
+
+test('差分の行の文字は、入れ子の 3 段目までに置く（アプリは深い要素を描かない）', async ($, on) => {
+  engine(on, ghWithFiles)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  await ui.press({ key: 'file:src/a.ts' })
+  type Drawn = { type: string; children?: (Drawn | string)[] }
+  // いちばん外の箱を 0 段目として、文字を持つ要素の深さを測る。
+  const depthOf = (node: Drawn | string, text: RegExp, depth = 0): number => {
+    if (typeof node === 'string') return -1
+    const own = (node.children ?? []).filter((c): c is string => typeof c === 'string').join('')
+    if (text.test(own)) return depth
+    return Math.max(-1, ...(node.children ?? []).map(child => depthOf(child, text, depth + 1)))
+  }
+  const tree = (await ui.drawn()) as unknown as Drawn
+  expect(depthOf(tree, /^1 - old$/)).toBe(3)
+  expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
+  expect(depthOf(tree, /^@@ /)).toBe(1)
+  await ui.press({ key: 'view-unified' })
+  const code = (await ui.drawn()) as unknown as Drawn
+  expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)
+  await ui.unmount()
+})

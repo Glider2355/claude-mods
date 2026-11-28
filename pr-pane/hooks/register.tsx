@@ -17,6 +17,8 @@ import { cutPatch, splitRows } from './split'
 import type { Side, SplitRow } from './split'
 
 const PANE = 'pr-pane'
+// ペインの下に出す。スクショで、どの版が動いているかが分かる。plugin.json の version と揃える。
+const VERSION = '0.3.2'
 const TITLE = 'PR'
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
@@ -578,7 +580,7 @@ export const register: Register = on => {
       // 中の Text を描かないことがあるので、1 つの半分は 1 つの Text だけにする。
       // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
       // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
-      const splitPatch = (rows: SplitRow[]) => {
+      const splitPatch = (rows: SplitRow[]): JSX.Element[] => {
         const maxNo = rows.reduce(
           (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
           0,
@@ -591,25 +593,24 @@ export const register: Register = on => {
             </Text>
           </Box>
         )
-        return (
-          <Box flexDirection="column">
-            {rows.map(row =>
-              row.kind === 'hunk' ? (
-                <Text mono dimColor wrap="truncate-end">
-                  {row.text}
-                </Text>
-              ) : (
-                <Box flexDirection="row" gap={1}>
-                  {side(row.left)}
-                  {side(row.right)}
-                </Box>
-              ),
-            )}
-          </Box>
+        return rows.map(row =>
+          row.kind === 'hunk' ? (
+            <Text mono dimColor wrap="truncate-end">
+              {row.text}
+            </Text>
+          ) : (
+            <Box flexDirection="row" gap={1}>
+              {side(row.left)}
+              {side(row.right)}
+            </Box>
+          ),
         )
       }
 
-      const diff = async (pr: PrInfo): Promise<JSX.Element> => {
+      // 差分は、いちばん外の列にじかに並べる要素の並びで返す（ほかのタブは 1 つの要素）。
+      type Shown = JSX.Element | (JSX.Element | false)[] | null
+
+      const diff = async (pr: PrInfo): Promise<Shown> => {
         const state = await read($, files)
         const view = await read($, diffView)
         const filesLink = <Link href={`${pr.url}/files`}>GitHub で差分を見る</Link>
@@ -639,85 +640,66 @@ export const register: Register = on => {
             {view === to ? `[${label}]` : label}
           </Button>
         )
-        return (
-          <Box flexDirection="column">
-            <Box flexDirection="row" gap={1}>
-              <Text dimColor>{state.files.length} ファイル</Text>
-              {filesLink}
-            </Box>
-            <Box flexDirection="row" gap={2}>
-              {viewButton('split', '左右に並べる')}
-              {viewButton('unified', 'まとめて出す')}
-            </Box>
-            {state.isListCut && (
-              <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>
-            )}
-            {state.files.slice(0, limit).map(file => {
-              const isOpen = opened.has(file.path)
-              const status = FILE_STATUS[file.status]
-              return (
-                <Box flexDirection="column" marginTop={isOpen ? 1 : 0}>
-                  <Button key={`file:${file.path}`} plain onPress={() => toggle(file.path)}>
-                    {isOpen ? '▾' : '▸'} {file.path}{' '}
-                    <Text color="diffAdded">+{file.additions}</Text>{' '}
-                    <Text color="diffRemoved">−{file.deletions}</Text>
-                    {status ? <Text dimColor> {status}</Text> : ''}
-                  </Button>
-                  {isOpen &&
-                    (file.patch === '' ? (
-                      <Text dimColor>差分が大きすぎるかバイナリのため、ここでは出せません。</Text>
-                    ) : (
-                      (() => {
-                        const shown = rowLimit[file.path] ?? ROW_PAGE
-                        // 「まとめて出す」も同じだけの行で切る。
-                        const rows = splitRows(file.patch)
-                        const lines = file.patch.split('\n')
-                        const rest = view === 'split' ? rows.length - shown : lines.length - shown
-                        return (
-                          <Box flexDirection="column">
-                            {view === 'split' ? (
-                              splitPatch(rows.slice(0, shown))
-                            ) : (
-                              <Code
-                                source={cutPatch(file.patch, shown)}
-                                format="diff"
-                                path={file.path}
-                                wrap="truncate-end"
-                              />
-                            )}
-                            {rest > 0 && (
-                              <Button
-                                key={`more-rows:${file.path}`}
-                                plain
-                                onPress={() =>
-                                  update($, rowLimits, now => ({ ...now, [file.path]: shown + ROW_PAGE }))
-                                }
-                              >
-                                ほか {rest} 行（{ROW_PAGE} 行ずつ出す）
-                              </Button>
-                            )}
-                            {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
-                          </Box>
-                        )
-                      })()
-                    ))}
-                </Box>
-              )
-            })}
-            {state.files.length > limit && (
-              <Button
-                key="more-files"
-                plain
-                onPress={() => update($, fileLimit, n => n + FILE_PAGE)}
-              >
-                ほか {state.files.length - limit} ファイル（{FILE_PAGE} 件ずつ出す）
+        // ファイルも行も、同じ 1 本の列にじかに並べる（箱で包まない）。アプリは入れ子が深い要素を
+        // 描かないので、行の文字までの深さを浅く保つ。
+        const fileItems = (file: PrFile): (JSX.Element | false)[] => {
+          const isOpen = opened.has(file.path)
+          const status = FILE_STATUS[file.status]
+          const head = (
+            <Box flexDirection="column" marginTop={isOpen ? 1 : 0}>
+              <Button key={`file:${file.path}`} plain onPress={() => toggle(file.path)}>
+                {isOpen ? '▾' : '▸'} {file.path}{' '}
+                <Text color="diffAdded">+{file.additions}</Text>{' '}
+                <Text color="diffRemoved">−{file.deletions}</Text>
+                {status ? <Text dimColor> {status}</Text> : ''}
               </Button>
-            )}
-          </Box>
-        )
+            </Box>
+          )
+          if (!isOpen) return [head]
+          if (file.patch === '') {
+            return [head, <Text dimColor>差分が大きすぎるかバイナリのため、ここでは出せません。</Text>]
+          }
+          const shown = rowLimit[file.path] ?? ROW_PAGE
+          // 「まとめて出す」も同じだけの行で切る。
+          const rows = splitRows(file.patch)
+          const rest = (view === 'split' ? rows.length : file.patch.split('\n').length) - shown
+          return [
+            head,
+            ...(view === 'split'
+              ? splitPatch(rows.slice(0, shown))
+              : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
+            rest > 0 && (
+              <Button
+                key={`more-rows:${file.path}`}
+                plain
+                onPress={() => update($, rowLimits, now => ({ ...now, [file.path]: shown + ROW_PAGE }))}
+              >
+                ほか {rest} 行（{ROW_PAGE} 行ずつ出す）
+              </Button>
+            ),
+            file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>,
+          ]
+        }
+        return [
+          <Box flexDirection="row" gap={1} marginTop={1}>
+            <Text dimColor>{state.files.length} ファイル</Text>
+            {filesLink}
+          </Box>,
+          <Box flexDirection="row" gap={2}>
+            {viewButton('split', '左右に並べる')}
+            {viewButton('unified', 'まとめて出す')}
+          </Box>,
+          state.isListCut && <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>,
+          ...state.files.slice(0, limit).flatMap(fileItems),
+          state.files.length > limit && (
+            <Button key="more-files" plain onPress={() => update($, fileLimit, n => n + FILE_PAGE)}>
+              ほか {state.files.length - limit} ファイル（{FILE_PAGE} 件ずつ出す）
+            </Button>
+          ),
+        ]
       }
 
-      const content = async (): Promise<JSX.Element | null> => {
+      const content = async (): Promise<Shown> => {
         if (current === 'list') return prList()
         if (snap.kind !== 'ok') return missing()
         if (current === 'summary') return summary(snap.pr)
@@ -728,7 +710,7 @@ export const register: Register = on => {
       const fetchedAt = snap.kind === 'loading' ? undefined : snap.fetchedAt
 
       // タブの中身が描けなくても、見出しとタブは残す。ほかのタブへ移れる。
-      let shown: JSX.Element | null
+      let shown: Shown
       try {
         shown = await content()
       } catch (error) {
@@ -740,12 +722,17 @@ export const register: Register = on => {
           {header()}
           {backButton}
           {tabs}
-          <Box flexDirection="column" marginTop={1}>
-            {shown}
-          </Box>
+          {Array.isArray(shown) ? (
+            shown
+          ) : (
+            <Box flexDirection="column" marginTop={1}>
+              {shown}
+            </Box>
+          )}
           <Box flexDirection="row" gap={1} marginTop={1}>
             {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に更新</Text>}
             {refreshButton}
+            <Text dimColor>v{VERSION}</Text>
           </Box>
         </Box>
       )
