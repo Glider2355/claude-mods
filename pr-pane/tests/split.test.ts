@@ -2,6 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 import { createdPrs, parseRemote, sessionIds } from '../hooks/github'
 import { cutPatch, splitRows } from '../hooks/split'
+import { statBlocks, treeOrder, treeRows } from '../hooks/tree'
+import type { PrFile } from '../types'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
   const rows = splitRows('@@ -10,3 +10,4 @@ fn\n a\n-b\n-c\n+B\n+C\n+D\n\\ No newline at end of file')
@@ -44,4 +46,45 @@ test('patch を途中で切ったら、最後の hunk の行数を残した行�
     left: { no: 11, text: 'd', kind: 'removed' },
     right: { no: null, text: '', kind: 'empty' },
   })
+})
+
+const file = (path: string): PrFile => ({ path, status: 'modified', additions: 1, deletions: 0, patch: '', isPatchCut: false })
+
+test('ファイルの道からツリーを組む。フォルダが先、中がフォルダ 1 つだけならつなげ、畳んだ中は出さない', () => {
+  const files = ['b.md', 'src/z.ts', 'src/lib/deep/only/x.ts', 'src/Lib2/y.ts', 'A.md', 'docs/guide/intro.md'].map(file)
+  const show = (closed: string[] = []) =>
+    treeRows(files, new Set(closed)).map(row => `${'  '.repeat(row.depth)}${row.kind === 'dir' ? `${row.name}/` : row.name}`)
+  expect(show()).toEqual([
+    'docs/guide/',
+    '  intro.md',
+    'src/',
+    '  lib/deep/only/',
+    '    x.ts',
+    '  Lib2/',
+    '    y.ts',
+    '  z.ts',
+    'A.md',
+    'b.md',
+  ])
+  expect(show(['src'])).toEqual(['docs/guide/', '  intro.md', 'src/', 'A.md', 'b.md'])
+  expect(treeRows(files, new Set(['src'])).find(row => row.path === 'src')).toMatchObject({ isOpen: false, fileCount: 3 })
+  // つなげたフォルダの path は、いちばん深いフォルダの道。
+  expect(treeRows(files).find(row => row.name === 'lib/deep/only')?.path).toBe('src/lib/deep/only')
+  expect(treeOrder(files).map(f => f.path)).toEqual([
+    'docs/guide/intro.md',
+    'src/lib/deep/only/x.ts',
+    'src/Lib2/y.ts',
+    'src/z.ts',
+    'A.md',
+    'b.md',
+  ])
+})
+
+test('増減の升は 5 つ。少しでもあれば 1 升は出し、合わせて 5 を超えない', () => {
+  expect(statBlocks(0, 0)).toEqual({ added: 0, removed: 0, neutral: 5 })
+  expect(statBlocks(2, 1)).toEqual({ added: 2, removed: 1, neutral: 2 })
+  expect(statBlocks(100, 40)).toEqual({ added: 4, removed: 1, neutral: 0 })
+  expect(statBlocks(500, 1)).toEqual({ added: 4, removed: 1, neutral: 0 })
+  expect(statBlocks(0, 30)).toEqual({ added: 0, removed: 5, neutral: 0 })
+  expect(statBlocks(5, 5)).toEqual({ added: 2, removed: 3, neutral: 0 })
 })

@@ -122,7 +122,7 @@ test('説明タブは PR の本文を、テンプレートのコメントを除�
   }
 })
 
-test('差分タブはファイルを並べ、押したファイルの差分を開く', async ($, on) => {
+test('差分タブはファイルを並べ、差分のあるファイルを初めから開き、見出しを押すと畳む', async ($, on) => {
   engine(on, ghWithFiles)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
@@ -130,22 +130,89 @@ test('差分タブはファイルを並べ、押したファイルの差分を�
     const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
     expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+    // 左右の表示では Code を使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
 
+    // 差分のある src/a.ts は初めから開いている。バイナリの img/b.png は畳んだまま。
     await ui.press({ key: 'view-unified' })
-    await ui.press({ key: 'file:src/a.ts' })
     expect((await ui.find({ type: 'Code' }))?.text).toContain('+new')
+    expect(await ui.find({ type: 'Text', text: /バイナリ/ })).toBeUndefined()
 
     await ui.press({ key: 'file:img/b.png' })
     expect(await ui.find({ type: 'Text', text: /バイナリ/ })).toBeDefined()
 
     await ui.press({ key: 'file:src/a.ts' })
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
+
+    // 次の画面のために、初めの状態に戻す。
+    await ui.press({ key: 'file:src/a.ts' })
     await ui.press({ key: 'file:img/b.png' })
     await ui.press({ key: 'view-split' })
     await ui.press({ key: 'tab-summary' })
     await ui.unmount()
   }
+})
+
+const TREE_LINES = [
+  ['pkg/app/src/main.ts', 'modified', 3, 1, '@@ -1,1 +1,1 @@\n-a\n+b'],
+  ['pkg/app/src/util/new.ts', 'added', 2, 0, '@@ -0,0 +1,2 @@\n+x\n+y'],
+  ['pkg/app/test/main.test.ts', 'removed', 0, 4, '@@ -1,1 +0,0 @@\n-gone'],
+  ['README.md', 'modified', 1, 1, '@@ -1,1 +1,1 @@\n-old\n+new'],
+]
+  .map(([path, status, additions, deletions, patch]) => JSON.stringify({ path, status, additions, deletions, patch, cut: false }))
+  .join('\n')
+
+test('差分タブの上にフォルダのツリーを出し、フォルダを畳め、ファイルを押すとその差分へ飛ぶ', async ($, on) => {
+  engine(on, argv => (argv[1] === 'api' ? ran(0, TREE_LINES) : ran(0, PR_JSON)))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  const labels = async () => (await ui.findAll({ type: 'Button' })).filter(b => /^(dir|tree):/.test(String(b.props.key))).map(b => b.text)
+  // 中がフォルダ 1 つだけのフォルダはつなげる。フォルダが先、ファイルが後。段は │ で下げる。
+  expect(await labels()).toEqual([
+    '▾ pkg/app',
+    '│ ▾ src',
+    '│ │ ▾ util',
+    '│ │ │ + new.ts +2 −0',
+    '│ │ ● main.ts +3 −1',
+    '│ ▾ test',
+    '│ │ − main.test.ts +0 −4',
+    '● README.md +1 −1',
+  ])
+  // 下の差分も、ツリーと同じ順に並ぶ。
+  const heads = (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('file:')).map(b => b.props.key)
+  expect(heads).toEqual(['file:pkg/app/src/util/new.ts', 'file:pkg/app/src/main.ts', 'file:pkg/app/test/main.test.ts', 'file:README.md'])
+  expect((await ui.find({ key: 'file:pkg/app/src/main.ts' }))?.text).toBe('▾ pkg/app/src/main.ts +3 −1 ■■■■□')
+
+  await ui.press({ key: 'dir:pkg/app/src' })
+  expect(await labels()).toEqual(['▾ pkg/app', '│ ▸ src 2 ファイル', '│ ▾ test', '│ │ − main.test.ts +0 −4', '● README.md +1 −1'])
+  await ui.press({ key: 'dir:pkg/app/src' })
+
+  // 畳んだファイルをツリーから押すと、開く（見出しまで動かすのは画面の仕事。テストのエンジンには
+  // 動かす相手がいないので、動かせなくても開くことを見る）。
+  await ui.press({ key: 'close-all' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeUndefined()
+  await ui.press({ key: 'tree:pkg/app/src/main.ts' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^1 \+ x$/ })).toBeUndefined()
+  // 開いているファイルは、ツリーで太字になる。
+  const bold = (await ui.findAll({ type: 'Text' })).filter(text => text.props.bold && text.text === 'main.ts')
+  expect(bold.length).toBe(2)
+  // もう一度押しても閉じない（ツリーは飛ぶだけ。畳むのは見出し）。
+  await ui.press({ key: 'tree:pkg/app/src/main.ts' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ b$/ })).toBeDefined()
+
+  await ui.press({ key: 'open-all' })
+  expect(await ui.find({ type: 'Text', text: /^1 \+ x$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^1 - gone$/ })).toBeDefined()
+
+  await ui.press({ key: 'toggle-tree' })
+  expect(await labels()).toEqual([])
+  expect(await ui.find({ key: 'file:README.md' })).toBeDefined()
+  await ui.press({ key: 'toggle-tree' })
+  expect((await labels()).length).toBe(8)
+  await ui.unmount()
 })
 
 test('差分の出力が切れたら、切れた最後の行を捨てて一部だと知らせる', async ($, on) => {
@@ -170,7 +237,6 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
-    await ui.press({ key: 'file:src/a.ts' })
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
     // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
@@ -190,7 +256,6 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
       ['1 - old', 'diffRemovedDimmed', true],
       ['1 + new', 'diffAddedDimmed', true],
     ])
-    await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
 })
@@ -284,7 +349,6 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
   expect(await ui.find({ type: 'Text', text: /マージできる/ })).toBeDefined()
 
   await ui.press({ key: 'tab-diff' })
-  await ui.press({ key: 'file:src/a.ts' })
   expect((await ui.find({ type: 'Text', text: /^1 \+ new$/ }))?.text).toBe('1 + new')
 
   await ui.press({ key: 'tab-list' })
@@ -414,7 +478,6 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
   {
     const ui = await mountReady($, 'desktop')
     await ui.press({ key: 'tab-diff' })
-    await ui.press({ key: 'file:big.ts' })
     // @@ の 1 行と、足した 119 行。
     expect(await ui.find({ type: 'Text', text: /^119 \+ line 119$/ })).toBeDefined()
     // 番号は左に寄せて右を埋める。行頭に空白を置かない（アプリは色の付いた行で行頭の空白を詰める）。
@@ -428,7 +491,10 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
     await ui.press({ key: 'view-unified' })
     expect((await ui.find({ type: 'Code' }))?.text).toContain('+line 150')
     await ui.press({ key: 'view-split' })
-    await ui.press({ key: 'file:big.ts' })
+    // 長い差分の下には、ツリーへ戻る道と畳む道がある。
+    expect(await ui.find({ key: 'top:big.ts' })).toBeDefined()
+    await ui.press({ key: 'close:big.ts' })
+    expect(await ui.find({ type: 'Text', text: /line 1$/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -456,7 +522,6 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-diff' })
-  await ui.press({ key: 'file:src/a.ts' })
   type Drawn = { type: string; children?: (Drawn | string)[] }
   // いちばん外の箱を 0 段目として、文字を持つ要素の深さを測る。
   const depthOf = (node: Drawn | string, text: RegExp, depth = 0): number => {
@@ -469,6 +534,9 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
   expect(depthOf(tree, /^1 - old$/)).toBe(3)
   expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
   expect(depthOf(tree, /^@@ /)).toBe(1)
+  // ツリーの行と、ファイルの見出しの中の文字も 3 段目まで。
+  expect(depthOf(tree, /^a\.ts$/)).toBe(3)
+  expect(depthOf(tree, /^▾ /)).toBe(2)
   await ui.press({ key: 'view-unified' })
   const code = (await ui.drawn()) as unknown as Drawn
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)

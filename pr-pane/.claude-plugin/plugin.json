@@ -1,6 +1,6 @@
 {
   "name": "pr-pane",
-  "version": "0.3.2",
-  "description": "GitHub の PR（一覧・状態・CI・説明・左右に並べた差分）をチャットの横のペインに出し続ける。gh が無い場所では GitHub MCP で取る",
+  "version": "0.4.0",
+  "description": "GitHub の PR（一覧・状態・CI・説明・フォルダのツリーと左右に並べた差分）をチャットの横のペインに出し続ける。gh が無い場所では GitHub MCP で取る",
   "types": "./types/index.d.ts"
 }

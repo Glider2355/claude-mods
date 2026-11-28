@@ -84,6 +84,9 @@ declare module 'claude-code' {
       fileLimit: Shaped<number>
       // 開いたファイルごとの、出す行の数。無いファイルは ROW_PAGE 行。
       rowLimits: Shaped<Record<string, number>>
+      // 差分のツリーで畳んだフォルダ（ツリーの行の path）。無いフォルダは開いている。
+      closedDirs: Shaped<string[]>
+      isTreeHidden: Shaped<boolean>
       list: Shaped<PrList>
       // null は「今のブランチの PR」。一覧で選んだら番号が入る。
       selected: Shaped<number | null>
