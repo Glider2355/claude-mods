@@ -61,7 +61,7 @@ const snapshot = atom(
   { shape: 'snapshot-2' },
 )
 const tab = atom({ plugin: 'pr-pane', key: 'tab' } as const, 'summary' as PrTab, {
-  shape: 'tab-2',
+  shape: 'tab-3',
 })
 const files = atom(
   { plugin: 'pr-pane', key: 'files' } as const,
@@ -548,18 +548,23 @@ const FILE_MARK: Record<string, { mark: string; color: string }> = {
 }
 const MODIFIED_MARK = { mark: '●', color: 'warning' }
 
-const TABS: PrTab[] = ['list', 'issues', 'sessions', 'summary', 'body', 'diff']
+// 上のタブは 3 つ。list は PR の一覧、issues は issue の一覧、sessions はこのセッションと子セッションが
+// 扱っているもの。
+const TOP_TABS: PrTab[] = ['list', 'issues', 'sessions']
+// PR を 1 つ選んだ先のタブ。summary は状態・CI・説明、diff は差分。一覧で PR を押すと summary が開く。
+const PR_TABS: PrTab[] = ['summary', 'diff']
 
-// list は PR の一覧、issues は issue の一覧、sessions はこのセッションと子セッションが扱っているもの。
-// 概要・説明・差分は、上に出している PR のもの。
 const TAB_LABEL: Record<PrTab, string> = {
   list: 'PR',
   issues: 'Issue',
   sessions: '担当',
   summary: '概要',
-  body: '説明',
   diff: '差分',
 }
+
+const isPrView = (one: PrTab) => PR_TABS.includes(one)
+// PR を選んだ先にいるあいだも、上のタブは PR を選んだままに見せる。
+const topOf = (one: PrTab): PrTab => (isPrView(one) ? 'list' : one)
 
 const SIDE_MARK: Record<Side['kind'], string> = { context: ' ', removed: '-', added: '+', empty: ' ' }
 
@@ -752,20 +757,19 @@ export const register: Register = on => {
         </Button>
       )
 
-      const tabs = (
-        <Box flexDirection="row" gap={2} marginTop={1}>
-          {TABS.map(one => (
-            <Button
-              key={`tab-${one}`}
-              plain
-              dimColor={one !== current}
-              onPress={() => showTab($, one)}
-            >
-              {one === current ? `[${TAB_LABEL[one]}]` : TAB_LABEL[one]}
+      const tabRow = (ones: PrTab[], isOn: (one: PrTab) => boolean, marginTop: number) => (
+        <Box flexDirection="row" gap={2} marginTop={marginTop}>
+          {ones.map(one => (
+            <Button key={`tab-${one}`} plain dimColor={!isOn(one)} onPress={() => showTab($, one)}>
+              {isOn(one) ? `[${TAB_LABEL[one]}]` : TAB_LABEL[one]}
             </Button>
           ))}
         </Box>
       )
+      // 上のタブ。PR を選んだ先（概要・差分）にいるときに PR を押すと、一覧に戻る。
+      const tabs = tabRow(TOP_TABS, one => one === topOf(current), 0)
+      // PR を選んだ先のタブ。
+      const prTabs = tabRow(PR_TABS, one => one === current, 1)
 
       const header = () => {
         if (snap.kind === 'loading') return <Text dimColor>PR を取得しています…</Text>
@@ -783,12 +787,20 @@ export const register: Register = on => {
         return <Text color="error">PR を取得できませんでした</Text>
       }
 
-      const backButton =
-        chosen !== null ? (
-          <Button key="back-current" plain dimColor onPress={() => choose($, null)}>
-            ← 今のブランチの PR に戻る
+      // PR を選んだ先の、いちばん上の行。一覧へ戻る道と、一覧で選んだ PR を見ているときは
+      // 今のブランチの PR へ戻る道。
+      const backRow = (
+        <Box flexDirection="row" gap={2} marginTop={1}>
+          <Button key="back-list" plain dimColor onPress={() => showTab($, 'list')}>
+            ← PR の一覧
           </Button>
-        ) : null
+          {chosen !== null && (
+            <Button key="back-current" plain dimColor onPress={() => choose($, null)}>
+              今のブランチの PR へ
+            </Button>
+          )}
+        </Box>
+      )
 
       // 今の PR が要るタブで、PR が取れていないときに出す。
       const missing = (): JSX.Element | null => {
@@ -796,7 +808,7 @@ export const register: Register = on => {
           return (
             <Box flexDirection="column">
               {snap.branch !== '' && <Text dimColor>ブランチ: {snap.branch}</Text>}
-              <Text dimColor>ほかの PR は「一覧」から開けます。</Text>
+              <Text dimColor>ほかの PR は「← PR の一覧」から開けます。</Text>
             </Box>
           )
         }
@@ -1448,9 +1460,15 @@ export const register: Register = on => {
         }
         if (current === 'sessions') return sessionsTab()
         if (snap.kind !== 'ok') return missing()
-        if (current === 'summary') return summary(snap.pr)
-        if (current === 'body') return body(snap.pr)
-        return diff(snap.pr)
+        if (current === 'diff') return diff(snap.pr)
+        // 概要: 状態と CI の下に、説明（PR の本文）を続ける。どれも、いちばん外の列にじかに並べる。
+        return [
+          <Box flexDirection="column" marginTop={1}>
+            {summary(snap.pr)}
+          </Box>,
+          divider('説明'),
+          body(snap.pr),
+        ]
       }
 
       const fetchedAt = snap.kind === 'loading' ? undefined : snap.fetchedAt
@@ -1465,9 +1483,10 @@ export const register: Register = on => {
 
       return (
         <Box flexDirection="column">
-          {header()}
-          {backButton}
           {tabs}
+          {isPrView(current) && backRow}
+          {isPrView(current) && header()}
+          {isPrView(current) && snap.kind === 'ok' && prTabs}
           {Array.isArray(shown) ? (
             shown
           ) : (

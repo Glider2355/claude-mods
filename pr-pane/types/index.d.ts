@@ -29,7 +29,8 @@ export type PrSnapshot =
   | { kind: 'error'; message: string; fetchedAt: number }
   | { kind: 'ok'; pr: PrInfo; fetchedAt: number }
 
-export type PrTab = 'list' | 'issues' | 'sessions' | 'summary' | 'body' | 'diff'
+// list・issues・sessions は上のタブ。summary（状態・CI・説明）と diff は、PR を 1 つ選んだ先のタブ。
+export type PrTab = 'list' | 'issues' | 'sessions' | 'summary' | 'diff'
 
 export type PrFile = {
   path: string

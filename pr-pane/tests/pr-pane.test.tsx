@@ -120,18 +120,54 @@ const FILE_LINES = [
 
 const ghWithFiles = (argv: readonly string[]) => (argv[1] === 'api' ? ran(0, FILE_LINES) : ran(0, PR_JSON))
 
-test('説明タブは PR の本文を、テンプレートのコメントを除いて出す', async ($, on) => {
+test('概要は、状態と CI の下に PR の本文を、テンプレートのコメントを除いて出す', async ($, on) => {
   engine(on, () => ran(0, PR_JSON))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await mountReady($, surface)
-    await ui.press({ key: 'tab-body' })
+    expect(await ui.find({ type: 'Text', text: /^CI / })).toBeDefined()
     const md = await ui.find({ type: 'Markdown' })
     expect(md?.text).toContain('一覧の並びを直した')
     expect(md?.text).not.toContain('テンプレート')
     await ui.unmount()
   }
+})
+
+test('上のタブは PR・Issue・担当の 3 つ。概要と差分は、PR を選んだ先に出す', async ($, on) => {
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, LIST_JSON)
+    if (argv[1] === 'api') return ran(0, FILE_LINES)
+    return ran(0, PR_JSON)
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  const tabs = async () => (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('tab-')).map(b => b.text)
+  // 初めは、今のブランチの PR の概要。上のタブは PR を選んだままに見せる。
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '[概要]', '差分'])
+  expect(await ui.find({ type: 'Link', text: /#42/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-diff' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '概要', '[差分]'])
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+
+  // 一覧には、PR の見出しも、概要・差分のタブも出さない。
+  await ui.press({ key: 'back-list' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当'])
+  expect(await ui.find({ type: 'Link', text: /#42/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /開いている PR 2 件/ })).toBeDefined()
+
+  // 一覧で PR を押すと、その PR の概要が開く。上の PR を押すと一覧に戻る。
+  await ui.press({ key: 'pr:42' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当', '[概要]', '差分'])
+  await ui.press({ key: 'tab-list' })
+  expect(await tabs()).toEqual(['[PR]', 'Issue', '担当'])
+
+  await ui.press({ key: 'tab-issues' })
+  expect((await tabs()).slice(0, 3)).toEqual(['PR', '[Issue]', '担当'])
+  await ui.unmount()
 })
 
 test('差分タブはファイルを並べ、差分のあるファイルを初めから開き、見出しを押すと畳む', async ($, on) => {
@@ -476,6 +512,7 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   expect(rows.map(rowText)).toEqual(['● ★ ✗ #42 チャプターの一覧を直す'])
   expect(rows[0]?.map(one => one.props?.color ?? null)).toEqual([null, 'claude', 'error', null])
   expect(await ui.find({ type: 'Text', text: /CI 0✓ 1✗ 0…$/ })).toBeDefined()
+  await ui.press({ key: 'pr:42' })
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
@@ -576,8 +613,8 @@ test('環境は読まない（読めない・答えないエンジンでペイ�
 
   const ui = await mountReady($, 'desktop')
   expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42')
-  await ui.press({ key: 'tab-list' })
   await ui.press({ key: 'tab-diff' })
+  await ui.press({ key: 'tab-list' })
   expect(reads).toBe(0)
   await ui.unmount()
 })
