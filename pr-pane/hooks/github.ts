@@ -77,7 +77,7 @@ function ghFailure(ran: Ran) {
 
 async function git($: Engine, args: string[]) {
   return $.process
-    .run(['git', ...args])
+    .run(['git', ...args], { timeoutMs: 10_000 })
     .then((r: { exitCode: number; stdout: string }) => (r.exitCode === 0 ? r.stdout.trim() : ''))
     .catch(() => '')
 }
