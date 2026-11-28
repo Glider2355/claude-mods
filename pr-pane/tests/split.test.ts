@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { createdPrs, parseRemote, sessionIds } from '../hooks/github'
-import { splitRows } from '../hooks/split'
+import { cutPatch, splitRows } from '../hooks/split'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
   const rows = splitRows('@@ -10,3 +10,4 @@ fn\n a\n-b\n-c\n+B\n+C\n+D\n\\ No newline at end of file')
@@ -33,4 +33,15 @@ test('PR の本文・環境・create_session の答えから、セッション�
   expect(sessionIds('https://claude.ai/code/session_01AbCdEfGh\nhttps://claude.ai/code/session_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
   expect(sessionIds('cse_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
   expect(sessionIds('my_session_x と env_01AbCdEfGh は違う')).toEqual([])
+})
+
+test('patch を途中で切ったら、最後の hunk の行数を残した行に合わせる', () => {
+  const patch = '@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,4 +10,5 @@ fn\n c\n-d\n+D\n+E\n e'
+  expect(cutPatch(patch, 100)).toBe(patch)
+  expect(cutPatch(patch, 7)).toBe('@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,2 +10,1 @@ fn\n c\n-d')
+  expect(splitRows(cutPatch(patch, 7)).at(-1)).toEqual({
+    kind: 'line',
+    left: { no: 11, text: 'd', kind: 'removed' },
+    right: { no: null, text: '', kind: 'empty' },
+  })
 })

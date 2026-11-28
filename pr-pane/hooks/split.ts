@@ -60,3 +60,29 @@ export function splitRows(patch: string): SplitRow[] {
 
   return rows
 }
+
+// patch の先頭 max 行だけにする。途中で切った最後の hunk は、@@ の行数を残した行に合わせて
+// 書き直す（合わないと diff として読めず、ただの文字として出る）。
+export function cutPatch(patch: string, max: number): string {
+  const lines = patch.split('\n')
+  if (lines.length <= max) return patch
+  const kept = lines.slice(0, max)
+  let header = -1
+  for (let i = kept.length - 1; i >= 0; i--) {
+    if (HUNK.test(kept[i] ?? '')) {
+      header = i
+      break
+    }
+  }
+  if (header < 0) return kept.join('\n')
+  let oldCount = 0
+  let newCount = 0
+  for (const line of kept.slice(header + 1)) {
+    if (line.startsWith('\\')) continue
+    if (line[0] !== '+') oldCount++
+    if (line[0] !== '-') newCount++
+  }
+  const m = HUNK.exec(kept[header] ?? '')
+  if (m) kept[header] = `@@ -${m[1]},${oldCount} +${m[2]},${newCount} @@${m[3]}`
+  return kept.join('\n')
+}

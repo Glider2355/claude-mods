@@ -13,13 +13,15 @@ import type {
   PrTab,
 } from '../types'
 import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
-import { splitRows } from './split'
-import type { Side } from './split'
+import { cutPatch, splitRows } from './split'
+import type { Side, SplitRow } from './split'
 
 const PANE = 'pr-pane'
 const TITLE = 'PR'
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
+// 1 ファイルで一度に出す行。差分の大きいファイルを開いても、描く量（アプリに送る量）を抑える。
+const ROW_PAGE = 120
 
 // 形を変えたらタグを上げる。前の版が残した値を読まずに捨てる。
 const snapshot = atom(
@@ -41,6 +43,11 @@ const openPaths = atom({ plugin: 'pr-pane', key: 'openPaths' } as const, [] as s
 const fileLimit = atom({ plugin: 'pr-pane', key: 'fileLimit' } as const, FILE_PAGE, {
   shape: 'file-limit-1',
 })
+const rowLimits = atom(
+  { plugin: 'pr-pane', key: 'rowLimits' } as const,
+  {} as Record<string, number>,
+  { shape: 'row-limits-1' },
+)
 const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
   shape: 'list-3',
 })
@@ -92,6 +99,13 @@ let isRefreshing = false
 let isFetchingFiles = false
 let isFetchingList = false
 
+// 取り直した中身が前と同じなら書かない。書くとペイン全体（開いた差分も）が描き直され、
+// クラウドのセッションではそれがまるごとアプリに送られて重い。
+// 最後に書いた中身（時刻を除く）は手元に持ち、比べるために読み直さない。
+const withoutTime = (value: object) => JSON.stringify({ ...value, fetchedAt: 0 })
+let lastSnapshot = ''
+let lastList = ''
+
 async function fetchSnapshot($: Engine): Promise<PrSnapshot> {
   const fetchedAt = Date.now()
   try {
@@ -112,6 +126,7 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   if (!(now.kind !== 'idle' && now.prNumber === pr.number)) {
     await update($, openPaths, () => [])
     await update($, fileLimit, () => FILE_PAGE)
+    await update($, rowLimits, () => ({}))
   }
   await update($, files, (): PrFiles => ({ kind: 'loading', prNumber: pr.number, headSha: pr.headSha }))
   try {
@@ -136,15 +151,24 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   }
 }
 
+async function writeList($: Engine, next: PrList) {
+  if (withoutTime(next) === lastList) return
+  lastList = withoutTime(next)
+  await update($, list, () => next)
+}
+
 async function fetchList($: Engine) {
   if (isFetchingList) return
   isFetchingList = true
-  if ((await read($, list)).kind !== 'ok') await update($, list, (): PrList => ({ kind: 'loading' }))
+  if ((await read($, list)).kind !== 'ok') {
+    lastList = ''
+    await update($, list, (): PrList => ({ kind: 'loading' }))
+  }
   try {
     const got = await loadList($)
-    await update($, list, (): PrList => ({ kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() }))
+    await writeList($, { kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() })
   } catch (error) {
-    await update($, list, (): PrList => ({ kind: 'error', message: errorText(error), fetchedAt: Date.now() }))
+    await writeList($, { kind: 'error', message: errorText(error), fetchedAt: Date.now() })
   } finally {
     isFetchingList = false
   }
@@ -155,7 +179,10 @@ async function refresh($: Engine, force = false) {
   isRefreshing = true
   try {
     const next = await fetchSnapshot($)
-    await update($, snapshot, () => next)
+    if (withoutTime(next) !== lastSnapshot) {
+      lastSnapshot = withoutTime(next)
+      await update($, snapshot, () => next)
+    }
     const current = await read($, tab)
     if (current === 'list') await fetchList($)
     if (next.kind === 'ok' && current === 'diff') await fetchFiles($, next.pr, force)
@@ -176,6 +203,7 @@ async function showTab($: Engine, to: PrTab) {
 
 async function choose($: Engine, number: number | null) {
   await update($, selected, () => number)
+  lastSnapshot = ''
   await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
   await update($, tab, () => 'summary' as PrTab)
   await refresh($)
@@ -536,10 +564,10 @@ export const register: Register = on => {
     // 左に前、右に後。1 行を横並びの Box にし、左右の半分を幅 50% ずつの Box に入れる。
     // 空白で桁を埋めて揃えるやり方は、端末でしか揃わない（アプリは桁の数え方が違い、
     // 行が端で切れて右が見えなくなる）。半分ずつの Box なら、どの画面でも左右に並ぶ。
+    // アプリは Text の中の Text を描かないことがあるので、1 つの半分は 1 つの Text だけにする。
     // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
     // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
-    const splitPatch = (file: PrFile) => {
-      const rows = splitRows(file.patch)
+    const splitPatch = (rows: SplitRow[]) => {
       const maxNo = rows.reduce(
         (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
         0,
@@ -548,8 +576,7 @@ export const register: Register = on => {
       const side = (one: Side) => (
         <Box width="50%" flexShrink={1} overflow="hidden" backgroundColor={SIDE_BACKGROUND[one.kind]}>
           <Text wrap="truncate-end">
-            <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
-            {` ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
+            {`${one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)} ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
           </Text>
         </Box>
       )
@@ -561,9 +588,8 @@ export const register: Register = on => {
                 {row.text}
               </Text>
             ) : (
-              <Box flexDirection="row">
+              <Box flexDirection="row" gap={1}>
                 {side(row.left)}
-                <Text dimColor>│</Text>
                 {side(row.right)}
               </Box>
             ),
@@ -592,6 +618,7 @@ export const register: Register = on => {
       }
       const opened = new Set(await read($, openPaths))
       const limit = await read($, fileLimit)
+      const rowLimit = await read($, rowLimits)
       const toggle = (path: string) =>
         update($, openPaths, paths =>
           paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
@@ -629,14 +656,39 @@ export const register: Register = on => {
                   (file.patch === '' ? (
                     <Text dimColor>差分が大きすぎるかバイナリのため、ここでは出せません。</Text>
                   ) : (
-                    <Box flexDirection="column">
-                      {view === 'split' ? (
-                        splitPatch(file)
-                      ) : (
-                        <Code source={file.patch} format="diff" path={file.path} wrap="truncate-end" />
-                      )}
-                      {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
-                    </Box>
+                    (() => {
+                      const shown = rowLimit[file.path] ?? ROW_PAGE
+                      // 「まとめて出す」も同じだけの行で切る。
+                      const rows = splitRows(file.patch)
+                      const lines = file.patch.split('\n')
+                      const rest = view === 'split' ? rows.length - shown : lines.length - shown
+                      return (
+                        <Box flexDirection="column">
+                          {view === 'split' ? (
+                            splitPatch(rows.slice(0, shown))
+                          ) : (
+                            <Code
+                              source={cutPatch(file.patch, shown)}
+                              format="diff"
+                              path={file.path}
+                              wrap="truncate-end"
+                            />
+                          )}
+                          {rest > 0 && (
+                            <Button
+                              key={`more-rows:${file.path}`}
+                              plain
+                              onPress={() =>
+                                update($, rowLimits, now => ({ ...now, [file.path]: shown + ROW_PAGE }))
+                              }
+                            >
+                              ほか {rest} 行（{ROW_PAGE} 行ずつ出す）
+                            </Button>
+                          )}
+                          {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
+                        </Box>
+                      )
+                    })()
                   ))}
               </Box>
             )
@@ -673,7 +725,7 @@ export const register: Register = on => {
           {await content()}
         </Box>
         <Box flexDirection="row" gap={1} marginTop={1}>
-          {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に取得</Text>}
+          {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に更新</Text>}
           {refreshButton}
         </Box>
       </Box>
