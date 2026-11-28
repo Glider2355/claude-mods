@@ -12,7 +12,7 @@ import type {
   PrTab,
 } from '../types'
 import { createdPrs, errorText, loadFiles, loadList, loadPr } from './github'
-import { fit, splitRows } from './split'
+import { splitRows } from './split'
 import type { Side } from './split'
 
 const PANE = 'pr-pane'
@@ -447,7 +447,9 @@ export const register: Register = on => {
       return text === '' ? <Text dimColor>説明はありません。</Text> : <Markdown text={text} />
     }
 
-    // 左に前、右に後。1 行を 1 つの Text にし、桁を揃えて区切り │ の位置を合わせる。
+    // 左に前、右に後。1 行を横並びの Box にし、左右の半分を幅 50% ずつの Box に入れる。
+    // 空白で桁を埋めて揃えるやり方は、端末でしか揃わない（アプリは桁の数え方が違い、
+    // 行が端で切れて右が見えなくなる）。半分ずつの Box なら、どの画面でも左右に並ぶ。
     // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
     // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
     const splitPatch = (file: PrFile) => {
@@ -457,27 +459,27 @@ export const register: Register = on => {
         0,
       )
       const noWidth = String(maxNo).length
-      const half = Math.max(16, Math.floor((e.props.bodyColumns - 1) / 2))
-      const textWidth = half - noWidth - 3
       const side = (one: Side) => (
-        <Text backgroundColor={SIDE_BACKGROUND[one.kind]}>
-          <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
-          {` ${SIDE_MARK[one.kind]} ${fit(one.text, textWidth)}`}
-        </Text>
+        <Box width="50%" flexShrink={1} overflow="hidden" backgroundColor={SIDE_BACKGROUND[one.kind]}>
+          <Text wrap="truncate-end">
+            <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
+            {` ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
+          </Text>
+        </Box>
       )
       return (
-        <Box flexDirection="column" overflowX="scroll">
+        <Box flexDirection="column" mono>
           {rows.map(row =>
             row.kind === 'hunk' ? (
               <Text dimColor wrap="truncate-end">
                 {row.text}
               </Text>
             ) : (
-              <Text mono wrap="truncate-end">
+              <Box flexDirection="row">
                 {side(row.left)}
                 <Text dimColor>│</Text>
                 {side(row.right)}
-              </Text>
+              </Box>
             ),
           )}
         </Box>

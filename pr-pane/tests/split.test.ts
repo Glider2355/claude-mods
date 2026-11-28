@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { createdPrs, parseRemote } from '../hooks/github'
-import { fit, splitRows } from '../hooks/split'
+import { splitRows } from '../hooks/split'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
   const rows = splitRows('@@ -10,3 +10,4 @@ fn\n a\n-b\n-c\n+B\n+C\n+D\n\\ No newline at end of file')
@@ -12,12 +12,6 @@ test('消した行と足した行を左右の組にし、余りは片側を空�
     { kind: 'line', left: { no: 12, text: 'c', kind: 'removed' }, right: { no: 12, text: 'C', kind: 'added' } },
     { kind: 'line', left: { no: null, text: '', kind: 'empty' }, right: { no: 13, text: 'D', kind: 'added' } },
   ])
-})
-
-test('全角は 2 桁と数えて揃え、はみ出す行は … で切る', () => {
-  expect(fit('あい', 6)).toBe('あい  ')
-  expect(fit('abcdefgh', 5)).toBe('abcd…')
-  expect(fit('あいう', 5)).toBe('あい…')
 })
 
 test('GitHub・SSH・クラウドの中継のどのリモートからも owner/repo を取る', () => {

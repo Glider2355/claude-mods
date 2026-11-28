@@ -159,11 +159,14 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
     await ui.press({ key: 'file:src/a.ts' })
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
-    const row = await ui.find({ type: 'Text', text: /│/ })
-    // 幅 40 の半分ずつ。左 19 桁・区切り・右 19 桁。
-    expect(row?.text).toBe(`1 - ${'old'.padEnd(15)}│1 + ${'new'.padEnd(15)}`)
-    const backgrounds = (await ui.findAll({ type: 'Text' })).map(text => text.props.backgroundColor).filter(Boolean)
-    expect(backgrounds).toEqual(['diffRemovedDimmed', 'diffAddedDimmed'])
+    // 1 行は横並びの Box。左の半分・区切り・右の半分を、幅 50% ずつの Box で並べる。
+    const row = (await ui.findAll({ type: 'Box', text: /│/ })).find(box => box.props.flexDirection === 'row')
+    expect(row?.text).toBe('1 - old│1 + new')
+    const halves = (await ui.findAll({ type: 'Box' })).filter(box => box.props.width === '50%')
+    expect(halves.map(box => [box.text, box.props.backgroundColor])).toEqual([
+      ['1 - old', 'diffRemovedDimmed'],
+      ['1 + new', 'diffAddedDimmed'],
+    ])
     await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
@@ -259,7 +262,7 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
 
   await ui.press({ key: 'tab-diff' })
   await ui.press({ key: 'file:src/a.ts' })
-  expect((await ui.find({ type: 'Text', text: /│/ }))?.text).toContain('new')
+  expect((await ui.find({ type: 'Box', text: /│.*new/ }))?.text).toContain('new')
 
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
