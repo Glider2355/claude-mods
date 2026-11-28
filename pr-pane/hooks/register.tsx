@@ -457,12 +457,6 @@ export const register: Register = on => {
         if (sessions.some(id => childIds.has(id)) || childBranches.has(head)) return 'child'
         return 'other'
       }
-      const originBadge = (origin: Origin) => {
-        if (origin === 'other') return ''
-        const { mark, color } = ORIGIN_MARK[origin]
-        return <Text color={color}>{mark} </Text>
-      }
-
       const refreshButton = (
         <Button key="refresh" plain onPress={() => refresh($, true)}>
           更新
@@ -568,24 +562,28 @@ export const register: Register = on => {
             <Text dimColor>── {label} ──</Text>
           </Box>
         )
+        // 1 件は 2 行。上は横並びの Box で、押せるのは番号と題だけにする。今出している PR の ●、
+        // ★ ◆、CI の印は、ボタンの外の Text に置く（アプリはボタンの中の Text に色を付けない）。
+        // 2 行とも一覧の列にじかに並べ、印の Text を 4 段目までに収める。
         const row = (item: (typeof state.items)[number], origin: Origin) => {
           const ci = CHECK_MARK[item.ci]
           const review = REVIEW_LABEL[item.reviewDecision]
-          return (
-            <Box flexDirection="column" marginTop={1}>
+          return [
+            <Box flexDirection="row" gap={1} marginTop={1}>
+              {item.number === shownNumber && <Text>●</Text>}
+              {origin !== 'other' && <Text color={ORIGIN_MARK[origin].color}>{ORIGIN_MARK[origin].mark}</Text>}
+              <Text color={ci.color}>{ci.mark}</Text>
               <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
-                {item.number === shownNumber ? '● ' : ''}
-                {originBadge(origin)}
-                <Text color={ci.color}>{ci.mark}</Text> #{item.number} {item.title}
+                #{item.number} {item.title}
               </Button>
-              <Text dimColor wrap="truncate-end">
-                {item.isDraft ? 'Draft · ' : ''}
-                {item.author !== '' ? `${item.author} · ` : ''}
-                {item.head}
-                {review ? ` · ${review.text}` : ''}
-              </Text>
-            </Box>
-          )
+            </Box>,
+            <Text dimColor wrap="truncate-end">
+              {item.isDraft ? 'Draft · ' : ''}
+              {item.author !== '' ? `${item.author} · ` : ''}
+              {item.head}
+              {review ? ` · ${review.text}` : ''}
+            </Text>,
+          ]
         }
         return (
           <Box flexDirection="column">
@@ -595,11 +593,11 @@ export const register: Register = on => {
             </Text>
             {state.isCut && <Text color="warning">多すぎるため、一部だけ出しています。</Text>}
             {mine.length > 0 && divider('★ このセッションで作った PR')}
-            {mine.map(item => row(item, 'mine'))}
+            {mine.flatMap(item => row(item, 'mine'))}
             {fromChildren.length > 0 && divider('◆ 子セッションで作った PR')}
-            {fromChildren.map(item => row(item, 'child'))}
+            {fromChildren.flatMap(item => row(item, 'child'))}
             {counts.length > 0 && others.length > 0 && divider('ほかの PR')}
-            {others.map(item => row(item, 'other'))}
+            {others.flatMap(item => row(item, 'other'))}
           </Box>
         )
       }

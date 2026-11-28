@@ -29,6 +29,18 @@ async function mountReady($: Parameters<TestBody>[0], surface: Surface) {
   return ui
 }
 
+type Node = { type: string; props?: Record<string, unknown>; children?: (Node | string)[] }
+const flat = (node: Node | string): string => (typeof node === 'string' ? node : (node.children ?? []).map(flat).join(''))
+
+// 一覧タブの 1 件の上の行（横並びの Box）を、上から順に。印はボタンの外の Text、押せるのは番号と題。
+async function listRows(ui: Awaited<ReturnType<typeof mountReady>>) {
+  const boxes = (await ui.findAll({ type: 'Box' })) as unknown as Node[]
+  return boxes
+    .filter(box => (box.children ?? []).some(c => typeof c !== 'string' && c.type === 'Button' && String(c.props?.key).startsWith('pr:')))
+    .map(box => (box.children ?? []).filter((c): c is Node => typeof c !== 'string'))
+}
+const rowText = (row: Node[]) => row.map(flat).join(' ')
+
 const PR_JSON = JSON.stringify({
   number: 42,
   title: 'チャプターの一覧を直す',
@@ -412,10 +424,14 @@ test('このセッションで gh pr create した PR は、一覧の先頭に �
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
-  const buttons = await ui.findAll({ type: 'Button', text: /#\d+/ })
-  expect(buttons[0]?.text).toContain('★')
-  expect(buttons[0]?.text).toContain('#7')
-  expect(buttons[1]?.text).not.toContain('★')
+  const rows = await listRows(ui)
+  // ★ と CI の印は色の付いた Text でボタンの外に置く（アプリはボタンの中の Text に色を付けない）。
+  // 今出している PR（#42）には ● が付く。
+  expect(rows.map(rowText)).toEqual(['★ · #7 別の PR', '● ✗ #42 チャプターの一覧を直す'])
+  expect(rows.map(row => row.map(one => [one.type, one.props?.color ?? null]))).toEqual([
+    [['Text', 'claude'], ['Text', 'subtle'], ['Button', null]],
+    [['Text', null], ['Text', 'error'], ['Button', null]],
+  ])
 
   await ui.press({ key: 'pr:7' })
   expect(await ui.find({ type: 'Text', text: /このセッションで作った PR/ })).toBeDefined()
@@ -491,8 +507,10 @@ test('子セッション（サブエージェントか create_session で作っ�
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った 3 件/ })).toBeDefined()
-  const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
-  expect(buttons.slice(0, 3).every(text => text.includes('◆'))).toBe(true)
+  const rows = await listRows(ui)
+  const buttons = rows.map(rowText)
+  expect(buttons.slice(0, 3).every(text => text.startsWith('◆ '))).toBe(true)
+  expect(rows.slice(0, 3).every(row => row[0]?.type === 'Text' && row[0].props?.color === 'suggestion')).toBe(true)
   expect(buttons.slice(0, 3).join(' ')).toMatch(/#10.*#9.*#8/)
   // 本文に親のセッションの URL があるだけの PR は、作るところを見ていないので印を付けない。
   expect(buttons.slice(3).join(' ')).toMatch(/#11.*#7/)
