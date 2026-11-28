@@ -4,11 +4,17 @@
 // 3. GitHub MCP: gh が無い場所
 import type { EngineInterface as Engine } from 'claude-code'
 
-import type { PrCheck, PrCheckResult, PrFile, PrInfo, PrListItem } from '../types'
+import type { PrCheck, PrCheckCounts, PrCheckResult, PrFile, PrInfo, PrListItem } from '../types'
 
 export const PATCH_LIMIT = 20_000
 // 一覧は開いている PR を全部出す。MCP で取るときだけ、ページを回しすぎないよう上限を置く。
 const LIST_LIMIT = 1000
+// REST と MCP の一覧には CI が無いので、PR ごとにチェックを取りに行く。上からこの件数まで、
+// 一度にこの数ずつ。終わっているチェックは、この時間は取り直さない（30 秒ごとの取り直しで
+// PR の数だけ gh を起こさないため）。
+const CI_LIST_LIMIT = 30
+const CI_BATCH = 6
+const CI_KEEP_MS = 5 * 60_000
 
 // デスクトップアプリから起動すると PATH に Homebrew が入らないことがある。
 const GH_CANDIDATES = ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh']
@@ -216,6 +222,12 @@ export function ciSummary(checks: PrCheck[]): PrCheckResult | 'none' {
   return checks.length > 0 ? 'skipped' : 'none'
 }
 
+export function countChecks(checks: PrCheck[]): PrCheckCounts {
+  const counts: PrCheckCounts = { success: 0, failure: 0, pending: 0, skipped: 0 }
+  for (const check of checks) counts[check.result]++
+  return counts
+}
+
 export function toPrInfo(raw: Json): PrInfo {
   return {
     number: Number(raw.number),
@@ -278,7 +290,47 @@ const restToListItem = (raw: Json): PrListItem => ({
   isDraft: raw.draft === true,
   reviewDecision: '',
   ci: 'none',
+  checks: countChecks([]),
 })
+
+// PR の head のコミット。gh api の一覧は sha に、MCP の一覧は head.sha に入れて返す。
+const headSha = (raw: Json) => String(raw.sha ?? obj(raw.head).sha ?? '')
+
+// 取ったチェックを、コミット（無ければ PR の番号）ごとに覚える。
+const ciCache = new Map<string, { at: number; checks: PrCheck[] }>()
+
+// 一覧の上から CI_LIST_LIMIT 件に、CI の結果を付ける。取れなかった PR は 'none' のまま
+// （一覧そのものは出す）。まだ走っているチェックのある PR は、毎回取り直す。
+async function withCi(
+  rows: Json[],
+  load: (raw: Json) => Promise<Json[]>,
+): Promise<PrListItem[]> {
+  const items = rows.map(restToListItem)
+  const now = Date.now()
+  const one = async (index: number) => {
+    const raw = rows[index]
+    const item = items[index]
+    if (!raw || !item) return
+    const key = headSha(raw) || `pr:${item.number}`
+    const kept = ciCache.get(key)
+    const isFresh = kept !== undefined && now - kept.at < CI_KEEP_MS && !kept.checks.some(c => c.result === 'pending')
+    let checks = isFresh ? kept.checks : undefined
+    if (!checks) {
+      try {
+        checks = restChecks(await load(raw))
+        ciCache.set(key, { at: now, checks })
+      } catch {
+        return
+      }
+    }
+    items[index] = { ...item, ci: ciSummary(checks), checks: countChecks(checks) }
+  }
+  const count = Math.min(items.length, CI_LIST_LIMIT)
+  for (let start = 0; start < count; start += CI_BATCH) {
+    await Promise.all(Array.from({ length: Math.min(CI_BATCH, count - start) }, (_, i) => one(start + i)))
+  }
+  return items
+}
 
 export type PrLookup = { kind: 'ok'; pr: PrInfo } | { kind: 'none'; branch: string }
 
@@ -426,7 +478,10 @@ export async function loadFiles(
 
 // 本文は長いので、中のセッションの ID だけを持ってくる。
 const LIST_JQ =
-  '.[] | {number, title, html_url, draft, head: .head.ref, user: .user.login, sessions: [(.body // "") | scan("session_[A-Za-z0-9]+")]}'
+  '.[] | {number, title, html_url, draft, head: .head.ref, sha: .head.sha, user: .user.login, sessions: [(.body // "") | scan("session_[A-Za-z0-9]+")]}'
+
+// チェックは名前と結果だけを持ってくる（1 つが数 KB ある）。
+const RUNS_JQ = '.check_runs[] | {name, status, conclusion, html_url}'
 
 // 開いている PR を全部。
 export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut: boolean }> {
@@ -451,6 +506,7 @@ export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut:
           isDraft: raw.isDraft === true,
           reviewDecision: String(raw.reviewDecision ?? ''),
           ci: ciSummary(toChecks(raw.statusCheckRollup)),
+          checks: countChecks(toChecks(raw.statusCheckRollup)),
           sessions: sessionIds(String(raw.body ?? '')),
         }))
         return { items, isCut: items.length >= LIST_LIMIT }
@@ -460,23 +516,43 @@ export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut:
       name: 'gh api',
       run: async () => {
         const { owner, name } = needRepo(repo)
-        const got = await restPages($, `repos/${owner}/${name}/pulls?state=open&per_page=100`, LIST_JQ)
-        return { items: got.rows.map(restToListItem), isCut: got.isCut }
+        const base = `repos/${owner}/${name}`
+        const got = await restPages($, `${base}/pulls?state=open&per_page=100`, LIST_JQ)
+        const items = await withCi(got.rows, async raw => {
+          const sha = headSha(raw)
+          if (sha === '') return []
+          const runs = await restPages($, `${base}/commits/${sha}/check-runs?per_page=100`, RUNS_JQ, 30_000)
+          // jq を通さない答え（{ check_runs: [...] }）でも読む。
+          return runs.rows.flatMap(row => (Array.isArray(row.check_runs) ? (row.check_runs as Json[]) : [row]))
+        })
+        return { items, isCut: got.isCut }
       },
     },
     {
       name: 'GitHub MCP',
       run: async () => {
         const { owner, name } = needRepo(repo)
-        const items: PrListItem[] = []
+        const all: Json[] = []
+        let isCut = true
         for (let page = 1; page <= LIST_LIMIT / 100; page++) {
           const rows = asArray(
             await mcpJson($, 'list_pull_requests', { owner, repo: name, state: 'open', perPage: 100, page }),
           )
-          items.push(...rows.map(restToListItem))
-          if (rows.length < 100) return { items, isCut: false }
+          all.push(...rows)
+          if (rows.length < 100) {
+            isCut = false
+            break
+          }
         }
-        return { items, isCut: true }
+        const items = await withCi(all, raw =>
+          mcpJson($, 'pull_request_read', {
+            method: 'get_check_runs',
+            owner,
+            repo: name,
+            pullNumber: Number(raw.number),
+          }).then(asArray),
+        )
+        return { items, isCut }
       },
     },
   ])

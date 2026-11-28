@@ -65,7 +65,7 @@ const focused = atom({ plugin: 'pr-pane', key: 'focused' } as const, null as str
   shape: 'focused-1',
 })
 const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
-  shape: 'list-3',
+  shape: 'list-4',
 })
 const created = atom({ plugin: 'pr-pane', key: 'created' } as const, [] as string[], {
   shape: 'created-1',
@@ -565,14 +565,17 @@ export const register: Register = on => {
         // 1 件は 2 行。上は横並びの Box で、押せるのは番号と題だけにする。今出している PR の ●、
         // ★ ◆、CI の印は、ボタンの外の Text に置く（アプリはボタンの中の Text に色を付けない）。
         // 2 行とも一覧の列にじかに並べ、印の Text を 4 段目までに収める。
+        // CI の印は、チェックをまとめた結果（1 つでも失敗なら ✗、走っていれば …、全部通れば ✓）。
+        // チェックの無い PR には印を出さない。下の行に、結果ごとの数を出す。
         const row = (item: (typeof state.items)[number], origin: Origin) => {
           const ci = CHECK_MARK[item.ci]
           const review = REVIEW_LABEL[item.reviewDecision]
+          const { success, failure, pending } = item.checks
           return [
             <Box flexDirection="row" gap={1} marginTop={1}>
               {item.number === shownNumber && <Text>●</Text>}
               {origin !== 'other' && <Text color={ORIGIN_MARK[origin].color}>{ORIGIN_MARK[origin].mark}</Text>}
-              <Text color={ci.color}>{ci.mark}</Text>
+              {item.ci !== 'none' && <Text color={ci.color}>{ci.mark}</Text>}
               <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
                 #{item.number} {item.title}
               </Button>
@@ -582,6 +585,7 @@ export const register: Register = on => {
               {item.author !== '' ? `${item.author} · ` : ''}
               {item.head}
               {review ? ` · ${review.text}` : ''}
+              {item.ci !== 'none' ? ` · CI ${success}✓ ${failure}✗ ${pending}…` : ''}
             </Text>,
           ]
         }

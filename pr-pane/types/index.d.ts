@@ -2,6 +2,9 @@ export type PrCheckResult = 'success' | 'failure' | 'pending' | 'skipped'
 
 export type PrCheck = { name: string; result: PrCheckResult; url?: string }
 
+// チェックの結果ごとの数。
+export type PrCheckCounts = Record<PrCheckResult, number>
+
 export type PrInfo = {
   number: number
   title: string
@@ -58,7 +61,9 @@ export type PrListItem = {
   author: string
   isDraft: boolean
   reviewDecision: string
+  // チェックをまとめた 1 つの結果。チェックが無いか、取っていなければ 'none'。
   ci: PrCheckResult | 'none'
+  checks: PrCheckCounts
   // 本文に書かれた Claude Code のセッションの ID（session_ を除いた形）。
   sessions: string[]
 }

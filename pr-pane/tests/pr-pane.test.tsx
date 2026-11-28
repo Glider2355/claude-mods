@@ -400,6 +400,9 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
 
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
+  // MCP の一覧には CI が無いので、PR ごとにチェックを取って印を付ける。
+  expect((await listRows(ui)).map(rowText)).toEqual(['● ✓ #42 チャプターの一覧を直す'])
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · CI 1✓ 0✗ 0…$/ })).toBeDefined()
   expect(calls).toContain('pull_request_read:get_files')
   await ui.unmount()
 })
@@ -426,12 +429,15 @@ test('このセッションで gh pr create した PR は、一覧の先頭に �
   expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
   const rows = await listRows(ui)
   // ★ と CI の印は色の付いた Text でボタンの外に置く（アプリはボタンの中の Text に色を付けない）。
-  // 今出している PR（#42）には ● が付く。
-  expect(rows.map(rowText)).toEqual(['★ · #7 別の PR', '● ✗ #42 チャプターの一覧を直す'])
+  // 今出している PR（#42）には ● が付く。チェックの無い PR（#7）には CI の印を出さない。
+  expect(rows.map(rowText)).toEqual(['★ #7 別の PR', '● ✗ #42 チャプターの一覧を直す'])
   expect(rows.map(row => row.map(one => [one.type, one.props?.color ?? null]))).toEqual([
-    [['Text', 'claude'], ['Text', 'subtle'], ['Button', null]],
+    [['Text', 'claude'], ['Button', null]],
     [['Text', null], ['Text', 'error'], ['Button', null]],
   ])
+  // 下の行に、チェックの結果ごとの数を出す。
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · 承認済み · CI 0✓ 1✗ 0…$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Draft · bob · feat\/other$/ })).toBeDefined()
 
   await ui.press({ key: 'pr:7' })
   expect(await ui.find({ type: 'Text', text: /このセッションで作った PR/ })).toBeDefined()
@@ -448,7 +454,7 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
       return ran(0, JSON.stringify({ check_runs: [{ name: 'Unit', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/o/r/runs/1' }] }))
     }
     if (path.includes('/pulls?state=open')) {
-      return ran(0, JSON.stringify({ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: 'fix/chapters', user: 'alice' }))
+      return ran(0, JSON.stringify({ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: 'fix/chapters', sha: 'abc', user: 'alice' }))
     }
     if (path.includes('/files')) return ran(0, FILE_LINES)
     return ran(0, JSON.stringify({
@@ -463,6 +469,11 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 0✓ 1✗ 0… 0–')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters/ })).toBeDefined()
+  // REST の一覧にも CI が無い。head のコミットのチェックを取って、失敗の ✗ を赤で出す。
+  const rows = await listRows(ui)
+  expect(rows.map(rowText)).toEqual(['● ✗ #42 チャプターの一覧を直す'])
+  expect(rows[0]?.map(one => one.props?.color ?? null)).toEqual([null, 'error', null])
+  expect(await ui.find({ type: 'Text', text: /CI 0✓ 1✗ 0…$/ })).toBeDefined()
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
