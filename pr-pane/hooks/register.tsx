@@ -13,6 +13,8 @@ import type {
   PrTab,
 } from '../types'
 import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
+import { highlight } from './highlight'
+import type { TokenKind } from './highlight'
 import { cutPatch, splitRows } from './split'
 import type { Side, SplitRow } from './split'
 
@@ -249,6 +251,15 @@ const TAB_LABEL: Record<PrTab, string> = {
   summary: '概要',
   body: '説明',
   diff: '差分',
+}
+
+// 言語の色。テーマの色の名前で付けるので、明るいテーマでも暗いテーマでも読める。
+// コメントは色でなく薄くする。
+const TOKEN_COLOR: Record<Exclude<TokenKind, 'comment'>, string> = {
+  keyword: 'claude',
+  string: 'success',
+  number: 'warning',
+  type: 'suggestion',
 }
 
 const SIDE_MARK: Record<Side['kind'], string> = { context: ' ', removed: '-', added: '+', empty: ' ' }
@@ -576,11 +587,9 @@ export const register: Register = on => {
       // 左に前、右に後。1 行を横並びの Box にし、左右の半分を幅 50% ずつの Box に入れる。
       // 空白で桁を埋めて揃えるやり方は、端末でしか揃わない（アプリは桁の数え方が違い、
       // 行が端で切れて右が見えなくなる）。半分ずつの Box なら、どの画面でも左右に並ぶ。
-      // 等幅と地の色は Text に付ける（Box の mono は新しいエンジンにしか無い）。アプリは Text の
-      // 中の Text を描かないことがあるので、1 つの半分は 1 つの Text だけにする。
-      // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
-      // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
-      const splitPatch = (rows: SplitRow[]): JSX.Element[] => {
+      // 消した行は赤、足した行は緑の地にする。アプリの Code は言語の色と差分の色を同時に
+      // 出せないので、言語の色は行を自分で切り分けて、Text の中の Text で付ける。
+      const splitPatch = (rows: SplitRow[], path: string): JSX.Element[] => {
         const maxNo = rows.reduce(
           (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
           0,
@@ -589,7 +598,17 @@ export const register: Register = on => {
         const side = (one: Side) => (
           <Box width="50%" flexShrink={1}>
             <Text mono wrap="truncate-end" backgroundColor={SIDE_BACKGROUND[one.kind]}>
-              {`${one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)} ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
+              <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
+              {` ${SIDE_MARK[one.kind]} `}
+              {highlight(one.text.replace(/\t/g, '  '), path).map(token =>
+                token.kind === undefined ? (
+                  token.text
+                ) : token.kind === 'comment' ? (
+                  <Text dimColor>{token.text}</Text>
+                ) : (
+                  <Text color={TOKEN_COLOR[token.kind]}>{token.text}</Text>
+                ),
+              )}
             </Text>
           </Box>
         )
@@ -612,7 +631,7 @@ export const register: Register = on => {
 
       const diff = async (pr: PrInfo): Promise<Shown> => {
         const state = await read($, files)
-        const view = await read($, diffView)
+        const view: DiffView = (await read($, diffView)) === 'unified' ? 'unified' : 'split'
         const filesLink = <Link href={`${pr.url}/files`}>GitHub で差分を見る</Link>
         if (state.kind === 'idle' || state.kind === 'loading') {
           return <Text dimColor>変更したファイルを取得しています…</Text>
@@ -635,44 +654,6 @@ export const register: Register = on => {
           update($, openPaths, paths =>
             paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
           )
-        // 左右に、言語の色を付けて出す。アプリの Code は「言語の色」か「差分の色」のどちらかしか
-        // 出せないので、ここでは言語の色を取り、変えた行は行頭の - と + で示す。
-        // @@ ごとに Code を左右に 1 つずつ。片側にしか無い行は、もう片側を空の行にして高さを揃える。
-        const codePatch = (rows: SplitRow[], path: string): JSX.Element[] => {
-          const out: JSX.Element[] = []
-          let lines: { left: Side; right: Side }[] = []
-          // 空の行は空白 1 つにする。何も無い行が最後に来ると、切り詰められて左右の高さがずれうる。
-          const text = (one: Side) => (one.kind === 'empty' ? ' ' : `${SIDE_MARK[one.kind]} ${one.text}`)
-          const half = (sides: Side[]) => (
-            <Box width="50%" flexShrink={1} flexDirection="column">
-              <Code source={sides.map(text).join('\n')} path={path} wrap="truncate-end" />
-            </Box>
-          )
-          const flush = () => {
-            if (lines.length === 0) return
-            out.push(
-              <Box flexDirection="row" gap={1}>
-                {half(lines.map(one => one.left))}
-                {half(lines.map(one => one.right))}
-              </Box>,
-            )
-            lines = []
-          }
-          for (const row of rows) {
-            if (row.kind === 'line') {
-              lines.push(row)
-              continue
-            }
-            flush()
-            out.push(
-              <Text mono dimColor wrap="truncate-end">
-                {row.text}
-              </Text>,
-            )
-          }
-          flush()
-          return out
-        }
         const viewButton = (to: DiffView, label: string) => (
           <Button key={`view-${to}`} plain dimColor={view !== to} onPress={() => update($, diffView, () => to)}>
             {view === to ? `[${label}]` : label}
@@ -704,10 +685,8 @@ export const register: Register = on => {
           return [
             head,
             ...(view === 'split'
-              ? splitPatch(rows.slice(0, shown))
-              : view === 'code'
-                ? codePatch(rows.slice(0, shown), file.path)
-                : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
+              ? splitPatch(rows.slice(0, shown), file.path)
+              : [<Code source={cutPatch(file.patch, shown)} format="diff" path={file.path} wrap="truncate-end" />]),
             rest > 0 && (
               <Button
                 key={`more-rows:${file.path}`}
@@ -726,8 +705,7 @@ export const register: Register = on => {
             {filesLink}
           </Box>,
           <Box flexDirection="row" gap={2}>
-            {viewButton('split', '左右（差分の色）')}
-            {viewButton('code', '左右（言語の色）')}
+            {viewButton('split', '左右に並べる')}
             {viewButton('unified', 'まとめて出す')}
           </Box>,
           state.isListCut && <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>,

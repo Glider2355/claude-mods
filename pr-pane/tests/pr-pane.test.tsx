@@ -174,14 +174,17 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
     // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
-    // アプリは Text の中の Text を描かないことがあるので、半分は 1 つの Text だけ。
+    // 半分は 1 つの Text。その中に、行の番号と、言語の色を付けた字を Text で入れる。
     const row = (await ui.findAll({ type: 'Box' })).find(box => box.props.flexDirection === 'row' && /old/.test(box.text))
     type Drawn = { type: string; children: (Drawn | string)[] }
     const halvesOfRow = (row?.children ?? []) as Drawn[]
     expect(halvesOfRow.map(half => half.type)).toEqual(['Box', 'Box'])
     for (const half of halvesOfRow) {
       const inner = half.children as Drawn[]
-      expect(inner.map(one => [one.type, one.children.every(c => typeof c === 'string')])).toEqual([['Text', true]])
+      expect(inner.map(one => one.type)).toEqual(['Text'])
+      // Text の中の Text は 1 段だけ（その中にさらに Text を入れない）。
+      const spans = (inner[0]?.children ?? []).filter((c): c is Drawn => typeof c !== 'string')
+      expect(spans.every(span => span.type === 'Text' && span.children.every(c => typeof c === 'string'))).toBe(true)
     }
     // 等幅と地の色は Text に付ける（Box の mono は古いエンジンに無い）。
     expect((await ui.findAll({ type: 'Box' })).some(box => 'mono' in box.props)).toBe(false)
@@ -190,6 +193,9 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
       ['1 - old', 'diffRemovedDimmed', true],
       ['1 + new', 'diffAddedDimmed', true],
     ])
+    // 言語の色。src/a.ts の new は言葉なので色が付き、old はただの名前なので付かない。
+    const coloured = (await ui.findAll({ type: 'Text' })).filter(text => text.props.color === 'claude')
+    expect(coloured.map(text => text.text)).toEqual(['new'])
     await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
@@ -464,38 +470,12 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
     return Math.max(-1, ...(node.children ?? []).map(child => depthOf(child, text, depth + 1)))
   }
   const tree = (await ui.drawn()) as unknown as Drawn
-  expect(depthOf(tree, /^1 - old$/)).toBe(3)
-  expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
+  // 行の Text は 3 段目。その中の、番号や色の付いた字の Text は 4 段目（見本では 5 段目まで描かれた）。
+  expect(depthOf(tree, /^ - old$/)).toBe(3)
+  expect(depthOf(tree, /^new$/)).toBe(4)
   expect(depthOf(tree, /^@@ /)).toBe(1)
   await ui.press({ key: 'view-unified' })
   const code = (await ui.drawn()) as unknown as Drawn
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)
   await ui.unmount()
-})
-
-test('左右（言語の色）は、@@ ごとに Code を左右に 1 つずつ並べ、片側だけの行は空の行で高さを揃える', async ($, on) => {
-  const patch = '@@ -1,2 +1,3 @@ fn\n const a = 1\n-const b = 2\n+const b = 3\n+const c = 4\n@@ -9,1 +10,1 @@\n-old\n+new'
-  const file = JSON.stringify({ path: 'src/a.ts', status: 'modified', additions: 3, deletions: 2, patch, cut: false })
-  engine(on, argv => (argv[1] === 'api' ? ran(0, file) : ran(0, PR_JSON)))
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await mountReady($, surface)
-    await ui.press({ key: 'tab-diff' })
-    await ui.press({ key: 'file:src/a.ts' })
-    await ui.press({ key: 'view-code' })
-    const codes = await ui.findAll({ type: 'Code' })
-    // 言語の色は format を付けない Code にだけ付く。path で言語を決める。
-    expect(codes.map(code => [code.props.format, code.props.path])).toEqual(Array(4).fill([undefined, 'src/a.ts']))
-    expect(codes.map(code => code.props.source)).toEqual([
-      '  const a = 1\n- const b = 2\n ',
-      '  const a = 1\n+ const b = 3\n+ const c = 4',
-      '- old',
-      '+ new',
-    ])
-    expect((await ui.findAll({ type: 'Text', text: /^@@ / })).map(text => text.text)).toEqual(['@@ -1,2 +1,3 @@ fn', '@@ -9,1 +10,1 @@'])
-    await ui.press({ key: 'view-split' })
-    await ui.press({ key: 'file:src/a.ts' })
-    await ui.unmount()
-  }
 })
