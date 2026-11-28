@@ -174,14 +174,14 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
     // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
-    // アプリは Text の中の Text を描かないことがあるので、半分は 1 つの Text だけ。
+    // 半分は「Text 1 つに文字列 1 つ」だけ。アプリの画面で描かれると確かめた形。
     const row = (await ui.findAll({ type: 'Box' })).find(box => box.props.flexDirection === 'row' && /old/.test(box.text))
     type Drawn = { type: string; children: (Drawn | string)[] }
     const halvesOfRow = (row?.children ?? []) as Drawn[]
     expect(halvesOfRow.map(half => half.type)).toEqual(['Box', 'Box'])
     for (const half of halvesOfRow) {
       const inner = half.children as Drawn[]
-      expect(inner.map(one => [one.type, one.children.every(c => typeof c === 'string')])).toEqual([['Text', true]])
+      expect(inner.map(one => [one.type, one.children.length, typeof one.children[0]])).toEqual([['Text', 1, 'string']])
     }
     // 等幅と地の色は Text に付ける（Box の mono は古いエンジンに無い）。
     expect((await ui.findAll({ type: 'Box' })).some(box => 'mono' in box.props)).toBe(false)
@@ -417,6 +417,8 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
     await ui.press({ key: 'file:big.ts' })
     // @@ の 1 行と、足した 119 行。
     expect(await ui.find({ type: 'Text', text: /^119 \+ line 119$/ })).toBeDefined()
+    // 番号は左に寄せて右を埋める。行頭に空白を置かない（アプリは色の付いた行で行頭の空白を詰める）。
+    expect(await ui.find({ type: 'Text', text: /^1   \+ line 1$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /line 120$/ })).toBeUndefined()
     expect((await ui.find({ key: 'more-rows:big.ts' }))?.text).toContain('ほか 31 行')
     await ui.press({ key: 'more-rows:big.ts' })
@@ -445,5 +447,56 @@ test('環境は読まない（読めない・答えないエンジンでペイ�
   await ui.press({ key: 'tab-list' })
   await ui.press({ key: 'tab-diff' })
   expect(reads).toBe(0)
+  await ui.unmount()
+})
+
+test('差分の行の文字は、入れ子の 3 段目までに置く（アプリは深い要素を描かない）', async ($, on) => {
+  engine(on, ghWithFiles)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  await ui.press({ key: 'file:src/a.ts' })
+  type Drawn = { type: string; children?: (Drawn | string)[] }
+  // いちばん外の箱を 0 段目として、文字を持つ要素の深さを測る。
+  const depthOf = (node: Drawn | string, text: RegExp, depth = 0): number => {
+    if (typeof node === 'string') return -1
+    const own = (node.children ?? []).filter((c): c is string => typeof c === 'string').join('')
+    if (text.test(own)) return depth
+    return Math.max(-1, ...(node.children ?? []).map(child => depthOf(child, text, depth + 1)))
+  }
+  const tree = (await ui.drawn()) as unknown as Drawn
+  expect(depthOf(tree, /^1 - old$/)).toBe(3)
+  expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
+  expect(depthOf(tree, /^@@ /)).toBe(1)
+  await ui.press({ key: 'view-unified' })
+  const code = (await ui.drawn()) as unknown as Drawn
+  expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)
+  await ui.unmount()
+})
+
+test('「取得中」のまま残った差分の状態（読み直しや中断のあと）でも、取り直して出す', async ($, on) => {
+  engine(on, ghWithFiles)
+  // 前の版が取りに行っている途中で読み直された、という状態を置く。このモジュールは取りに行っていない。
+  let stored: { value: unknown; version: number } = {
+    value: { shape: 'files-1', value: { kind: 'loading', prNumber: 42, headSha: 'abc123' } },
+    version: 1,
+  }
+  const loose = on as unknown as (
+    event: string,
+    matcher: { plugin: string; key: string },
+    hook: (_: unknown, e: { value?: unknown }) => unknown,
+  ) => void
+  loose('state.get', { plugin: 'pr-pane', key: 'files' }, () => ({ value: { ...stored } }))
+  loose('state.set', { plugin: 'pr-pane', key: 'files' }, (_, e) => {
+    stored = { value: e.value, version: stored.version + 1 }
+    return { value: { isSet: true, version: stored.version } }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  expect(await ui.find({ type: 'Text', text: /変更したファイルを取得しています/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
 })
