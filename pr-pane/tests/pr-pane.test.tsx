@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 const PANE = {
@@ -183,10 +183,12 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
       const inner = half.children as Drawn[]
       expect(inner.map(one => [one.type, one.children.every(c => typeof c === 'string')])).toEqual([['Text', true]])
     }
-    const halves = (await ui.findAll({ type: 'Box' })).filter(box => box.props.width === '50%')
-    expect(halves.map(box => [box.text, box.props.backgroundColor])).toEqual([
-      ['1 - old', 'diffRemovedDimmed'],
-      ['1 + new', 'diffAddedDimmed'],
+    // 等幅と地の色は Text に付ける（Box の mono は古いエンジンに無い）。
+    expect((await ui.findAll({ type: 'Box' })).some(box => 'mono' in box.props)).toBe(false)
+    const sides = (await ui.findAll({ type: 'Text' })).filter(text => text.props.backgroundColor)
+    expect(sides.map(text => [text.text, text.props.backgroundColor, text.props.mono])).toEqual([
+      ['1 - old', 'diffRemovedDimmed', true],
+      ['1 + new', 'diffAddedDimmed', true],
     ])
     await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
@@ -377,7 +379,6 @@ test('子セッション（サブエージェントか create_session で作っ�
     const one = JSON.parse(list).find((pr: { number: number }) => pr.number === number)
     return ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), ...(one ?? {}), number: Number.isNaN(number) ? 42 : number }))
   })
-  mock.env(on, { CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_OWNSESSION01' })
   on('tool.call', (_, e) =>
     e.tool === 'mcp__claude-code-remote__create_session'
       ? { result: { content: [{ type: 'text', text: '{"session_id":"session_CHILDSESS01","status":"running"}' }] }, text: '' }
@@ -390,13 +391,13 @@ test('子セッション（サブエージェントか create_session で作っ�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
-  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件・◆ 子セッションで作った 3 件/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った 3 件/ })).toBeDefined()
   const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
-  expect(buttons[0]).toMatch(/★.*#7/)
-  expect(buttons.slice(1, 4).every(text => text.includes('◆'))).toBe(true)
-  expect(buttons.slice(1, 4).join(' ')).toMatch(/#10.*#9.*#8/)
-  expect(buttons[4]).toMatch(/#11/)
-  expect(buttons[4]).not.toMatch(/[★◆]/)
+  expect(buttons.slice(0, 3).every(text => text.includes('◆'))).toBe(true)
+  expect(buttons.slice(0, 3).join(' ')).toMatch(/#10.*#9.*#8/)
+  // 本文に親のセッションの URL があるだけの PR は、作るところを見ていないので印を付けない。
+  expect(buttons.slice(3).join(' ')).toMatch(/#11.*#7/)
+  expect(buttons.slice(3).join(' ')).not.toMatch(/[★◆]/)
 
   await ui.press({ key: 'pr:9' })
   expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った PR/ })).toBeDefined()
@@ -428,4 +429,21 @@ test('大きな差分は 120 行ずつ出し、押すと続きを出す', async 
     await ui.press({ key: 'file:big.ts' })
     await ui.unmount()
   }
+})
+
+test('環境は読まない（読めない・答えないエンジンでペインを止めないため）', async ($, on) => {
+  let reads = 0
+  engine(on, () => ran(0, PR_JSON))
+  on('env.get', () => {
+    reads++
+    return { value: undefined }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42')
+  await ui.press({ key: 'tab-list' })
+  await ui.press({ key: 'tab-diff' })
+  expect(reads).toBe(0)
+  await ui.unmount()
 })
