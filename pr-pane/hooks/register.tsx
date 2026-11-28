@@ -112,7 +112,9 @@ async function fetchSnapshot($: Engine): Promise<PrSnapshot> {
 async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   const now = await read($, files)
   const isSame = now.kind !== 'idle' && now.prNumber === pr.number && now.headSha === pr.headSha
-  if (isFetchingFiles || (isSame && !force && now.kind !== 'error')) return
+  // 取り直さないのは、同じ PR の同じ版をもう持っているときだけ。状態が「取得中」でも、この
+  // モジュールが取りに行っていなければ（読み直しや中断で残っただけなら）、取りに行く。
+  if (isFetchingFiles || (isSame && !force && now.kind === 'ok')) return
   isFetchingFiles = true
   if (!(now.kind !== 'idle' && now.prNumber === pr.number)) {
     await update($, openPaths, () => [])

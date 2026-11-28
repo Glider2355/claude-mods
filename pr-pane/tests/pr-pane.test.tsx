@@ -479,3 +479,29 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)
   await ui.unmount()
 })
+
+test('「取得中」のまま残った差分の状態（読み直しや中断のあと）でも、取り直して出す', async ($, on) => {
+  engine(on, ghWithFiles)
+  // 前の版が取りに行っている途中で読み直された、という状態を置く。このモジュールは取りに行っていない。
+  let stored: { value: unknown; version: number } = {
+    value: { shape: 'files-1', value: { kind: 'loading', prNumber: 42, headSha: 'abc123' } },
+    version: 1,
+  }
+  const loose = on as unknown as (
+    event: string,
+    matcher: { plugin: string; key: string },
+    hook: (_: unknown, e: { value?: unknown }) => unknown,
+  ) => void
+  loose('state.get', { plugin: 'pr-pane', key: 'files' }, () => ({ value: { ...stored } }))
+  loose('state.set', { plugin: 'pr-pane', key: 'files' }, (_, e) => {
+    stored = { value: e.value, version: stored.version + 1 }
+    return { value: { isSet: true, version: stored.version } }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-diff' })
+  expect(await ui.find({ type: 'Text', text: /変更したファイルを取得しています/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+  await ui.unmount()
+})
