@@ -673,3 +673,65 @@ test('「取得中」のまま残った差分の状態（読み直しや中断�
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
 })
+
+test('作業フォルダがリポジトリでないとき（リポジトリを 2 つ載せたセッション）は、中のリポジトリを選んで出す', async ($, on) => {
+  const dir = (name: string, kind: 'dir' | 'file' = 'dir') => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })
+  on('command.register', () => ({ value: { command: 'pr-pane' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  // app と docs がリポジトリ。notes はただのフォルダ、.cache と README.md は見ない。
+  on('fs.list', () => ({ value: [dir('.cache'), dir('docs'), dir('notes'), dir('app'), dir('README.md', 'file')] }))
+  const ghDirs: (string | undefined)[] = []
+  on('process.run', (_, e) => {
+    const [bin, ...args] = e.argv
+    if (bin === 'git') {
+      // 作業フォルダそのもの（cwd なし）と notes は、リポジトリではない。
+      if (e.init?.cwd !== 'app' && e.init?.cwd !== 'docs') return ran(128, '', 'fatal: not a git repository')
+      if (args[0] === 'remote') return ran(0, `git@github.com:o/${e.init?.cwd}.git\n`)
+      // docs のほうが新しいコミットを持つ。
+      if (args[0] === 'log') return ran(0, e.init?.cwd === 'docs' ? '200\n' : '100\n')
+      return ran(0, 'fix/chapters\n')
+    }
+    ghDirs.push(e.init?.cwd)
+    if (args[1] === 'list') return ran(0, LIST_JSON)
+    const repo = args[args.indexOf('-R') + 1]
+    return ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), title: `${repo} の PR` }))
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  const repos = async () => (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('repo:')).map(b => b.text)
+  // いちばん上にリポジトリを並べ、いちばん新しいコミットのある docs を出す。git も gh も docs の中で動かす。
+  expect(await repos()).toEqual(['o/app', '[o/docs]'])
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('o/docs の PR')
+  expect(ghDirs.every(cwd => cwd === 'docs')).toBe(true)
+
+  // 押すと、そのリポジトリに替わる。
+  await ui.press({ key: 'repo:app' })
+  expect(await repos()).toEqual(['[o/app]', 'o/docs'])
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('o/app の PR')
+  expect(ghDirs.at(-1)).toBe('app')
+  await ui.unmount()
+})
+
+test('作業フォルダがリポジトリなら、リポジトリを選ぶ行は出さない', async ($, on) => {
+  const dirs: (string | undefined)[] = []
+  on('command.register', () => ({ value: { command: 'pr-pane' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => {
+    dirs.push(e.init?.cwd)
+    return e.argv[0] === 'git' ? ran(0, 'true\n') : ran(0, PR_JSON)
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountReady($, 'desktop')
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42')
+  expect((await ui.findAll({ type: 'Button' })).some(b => String(b.props.key).startsWith('repo:'))).toBe(false)
+  // git も gh も、作業フォルダのまま動かす。
+  expect(dirs.length).toBeGreaterThan(0)
+  expect(dirs.every(cwd => cwd === undefined)).toBe(true)
+  await ui.unmount()
+})
