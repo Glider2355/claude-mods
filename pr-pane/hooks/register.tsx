@@ -262,6 +262,10 @@ const TOKEN_COLOR: Record<Exclude<TokenKind, 'comment'>, string> = {
   type: 'suggestion',
 }
 
+// 行の番号の桁を揃える詰め物。アプリは行頭のふつうの空白を詰めることがあり、地の色の付いた行
+// だけ 1 字ずれて見えたので、詰められない空白にする。
+const NBSP = '\u00a0'
+
 const SIDE_MARK: Record<Side['kind'], string> = { context: ' ', removed: '-', added: '+', empty: ' ' }
 
 // 地の色。テーマの差分の色に従う。
@@ -290,6 +294,12 @@ export const register: Register = on => {
     })
     // 画面がまだ付いていないと断られるが、付いたときに出るので気にしない。
     void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+    // コードを入れ替えて読み直したときは、状態が同じでも描き直す（古い版の絵を残さない）。
+    try {
+      $.ui.invalidate('ui.render')
+    } catch {
+      // 描き直しを頼めないエンジンでは、次に状態が変わったときに描き直される。
+    }
     void refresh($)
     $.clock.every(REFRESH_MS, () => refresh($))
 
@@ -598,7 +608,7 @@ export const register: Register = on => {
         const side = (one: Side) => (
           <Box width="50%" flexShrink={1}>
             <Text mono wrap="truncate-end" backgroundColor={SIDE_BACKGROUND[one.kind]}>
-              <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
+              <Text dimColor>{(one.no === null ? '' : String(one.no)).padStart(noWidth, NBSP)}</Text>
               {` ${SIDE_MARK[one.kind]} `}
               {highlight(one.text.replace(/\t/g, '  '), path).map(token =>
                 token.kind === undefined ? (
