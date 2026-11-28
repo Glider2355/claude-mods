@@ -66,6 +66,8 @@ export type Usage =
 declare module 'claude-code' {
   interface PluginState {
     'context-pane': {
+      // ペインが開いているか。閉じているあいだ、デスクトップアプリのプロンプトの上に「開く」を出す。
+      isOpen: Shaped<boolean>
       entries: Shaped<Entry[]>
       usage: Shaped<Usage>
       tab: Shaped<Tab>

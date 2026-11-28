@@ -129,6 +129,8 @@ export type RepoDir = { dir: string; repo: string }
 declare module 'claude-code' {
   interface PluginState {
     'pr-pane': {
+      // ペインが開いているか。閉じているあいだ、デスクトップアプリのプロンプトの上に「開く」を出す。
+      isOpen: Shaped<boolean>
       snapshot: Shaped<PrSnapshot>
       tab: Shaped<PrTab>
       files: Shaped<PrFiles>
