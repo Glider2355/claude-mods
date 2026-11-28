@@ -1,0 +1,5 @@
+{
+  "name": "claude-mods",
+  "owner": { "name": "Glider2355" },
+  "plugins": [{ "name": "pr-pane", "source": "./pr-pane" }]
+}

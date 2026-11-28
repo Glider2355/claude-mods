@@ -1,0 +1,594 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface as Engine, Register } from 'claude-code'
+
+import type {
+  DiffView,
+  PrCheckResult,
+  PrFile,
+  PrFiles,
+  PrInfo,
+  PrList,
+  PrSnapshot,
+  PrTab,
+} from '../types'
+import { createdPrs, errorText, loadFiles, loadList, loadPr } from './github'
+import { fit, splitRows } from './split'
+import type { Side } from './split'
+
+const PANE = 'pr-pane'
+const TITLE = 'PR'
+const REFRESH_MS = 30_000
+const FILE_PAGE = 50
+
+// 形を変えたらタグを上げる。前の版が残した値を読まずに捨てる。
+const snapshot = atom(
+  { plugin: 'pr-pane', key: 'snapshot' } as const,
+  { kind: 'loading' } as PrSnapshot,
+  { shape: 'snapshot-2' },
+)
+const tab = atom({ plugin: 'pr-pane', key: 'tab' } as const, 'summary' as PrTab, {
+  shape: 'tab-2',
+})
+const files = atom(
+  { plugin: 'pr-pane', key: 'files' } as const,
+  { kind: 'idle' } as PrFiles,
+  { shape: 'files-1' },
+)
+const openPaths = atom({ plugin: 'pr-pane', key: 'openPaths' } as const, [] as string[], {
+  shape: 'open-paths-1',
+})
+const fileLimit = atom({ plugin: 'pr-pane', key: 'fileLimit' } as const, FILE_PAGE, {
+  shape: 'file-limit-1',
+})
+const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
+  shape: 'list-2',
+})
+const created = atom({ plugin: 'pr-pane', key: 'created' } as const, [] as string[], {
+  shape: 'created-1',
+})
+
+// PR の URL から "owner/repo#番号" を作る。作った PR と一覧の PR を突き合わせる鍵。
+const prKey = (url: string) => {
+  const found = createdPrs(url)[0]
+  return found ? `${found.repo}#${found.number}` : ''
+}
+const selected = atom({ plugin: 'pr-pane', key: 'selected' } as const, null as number | null, {
+  shape: 'selected-1',
+})
+const diffView = atom({ plugin: 'pr-pane', key: 'diffView' } as const, 'split' as DiffView, {
+  shape: 'diff-view-1',
+})
+
+let isRefreshing = false
+let isFetchingFiles = false
+let isFetchingList = false
+
+async function fetchSnapshot($: Engine): Promise<PrSnapshot> {
+  const fetchedAt = Date.now()
+  try {
+    const found = await loadPr($, await read($, selected))
+    return found.kind === 'ok'
+      ? { kind: 'ok', pr: found.pr, fetchedAt }
+      : { kind: 'none', branch: found.branch, fetchedAt }
+  } catch (error) {
+    return { kind: 'error', message: errorText(error), fetchedAt }
+  }
+}
+
+async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
+  const now = await read($, files)
+  const isSame = now.kind !== 'idle' && now.prNumber === pr.number && now.headSha === pr.headSha
+  if (isFetchingFiles || (isSame && !force && now.kind !== 'error')) return
+  isFetchingFiles = true
+  if (!(now.kind !== 'idle' && now.prNumber === pr.number)) {
+    await update($, openPaths, () => [])
+    await update($, fileLimit, () => FILE_PAGE)
+  }
+  await update($, files, (): PrFiles => ({ kind: 'loading', prNumber: pr.number, headSha: pr.headSha }))
+  try {
+    const got = await loadFiles($, pr)
+    await update($, files, (): PrFiles => ({
+      kind: 'ok',
+      prNumber: pr.number,
+      headSha: pr.headSha,
+      files: got.files,
+      isListCut: got.isCut || got.files.length < pr.changedFiles,
+      fetchedAt: Date.now(),
+    }))
+  } catch (error) {
+    await update($, files, (): PrFiles => ({
+      kind: 'error',
+      prNumber: pr.number,
+      headSha: pr.headSha,
+      message: errorText(error),
+    }))
+  } finally {
+    isFetchingFiles = false
+  }
+}
+
+async function fetchList($: Engine) {
+  if (isFetchingList) return
+  isFetchingList = true
+  if ((await read($, list)).kind !== 'ok') await update($, list, (): PrList => ({ kind: 'loading' }))
+  try {
+    const got = await loadList($)
+    await update($, list, (): PrList => ({ kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() }))
+  } catch (error) {
+    await update($, list, (): PrList => ({ kind: 'error', message: errorText(error), fetchedAt: Date.now() }))
+  } finally {
+    isFetchingList = false
+  }
+}
+
+async function refresh($: Engine, force = false) {
+  if (isRefreshing) return
+  isRefreshing = true
+  try {
+    const next = await fetchSnapshot($)
+    await update($, snapshot, () => next)
+    const current = await read($, tab)
+    if (current === 'list') await fetchList($)
+    if (next.kind === 'ok' && current === 'diff') await fetchFiles($, next.pr, force)
+  } finally {
+    isRefreshing = false
+  }
+}
+
+async function showTab($: Engine, to: PrTab) {
+  await update($, tab, () => to)
+  if (to === 'list') {
+    await fetchList($)
+    return
+  }
+  const snap = await read($, snapshot)
+  if (to === 'diff' && snap.kind === 'ok') await fetchFiles($, snap.pr, false)
+}
+
+async function choose($: Engine, number: number | null) {
+  await update($, selected, () => number)
+  await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
+  await update($, tab, () => 'summary' as PrTab)
+  await refresh($)
+}
+
+const STATE_LABEL: Record<PrInfo['state'], string> = {
+  OPEN: 'Open',
+  CLOSED: 'Closed',
+  MERGED: 'Merged',
+}
+
+const REVIEW_LABEL: Record<string, { text: string; color: string }> = {
+  APPROVED: { text: '承認済み', color: 'success' },
+  CHANGES_REQUESTED: { text: '修正依頼あり', color: 'error' },
+  REVIEW_REQUIRED: { text: 'レビュー待ち', color: 'warning' },
+}
+
+const MERGE_LABEL: Record<string, { text: string; color: string }> = {
+  CLEAN: { text: 'マージできる', color: 'success' },
+  HAS_HOOKS: { text: 'マージできる', color: 'success' },
+  UNSTABLE: { text: 'マージできる（失敗したチェックあり）', color: 'warning' },
+  BLOCKED: { text: '条件待ち（レビューか必須チェック）', color: 'warning' },
+  BEHIND: { text: 'main より古い', color: 'warning' },
+  DIRTY: { text: 'main と衝突', color: 'error' },
+  DRAFT: { text: 'Draft', color: 'subtle' },
+}
+
+const CHECK_MARK: Record<PrCheckResult | 'none', { mark: string; color: string }> = {
+  failure: { mark: '✗', color: 'error' },
+  pending: { mark: '…', color: 'warning' },
+  success: { mark: '✓', color: 'success' },
+  skipped: { mark: '–', color: 'subtle' },
+  none: { mark: '·', color: 'subtle' },
+}
+
+const CHECK_ORDER: PrCheckResult[] = ['failure', 'pending', 'success', 'skipped']
+
+const FILE_STATUS: Record<string, string> = {
+  added: '追加',
+  removed: '削除',
+  renamed: '改名',
+  copied: '複製',
+}
+
+const TABS: PrTab[] = ['list', 'summary', 'body', 'diff']
+
+const TAB_LABEL: Record<PrTab, string> = {
+  list: '一覧',
+  summary: '概要',
+  body: '説明',
+  diff: '差分',
+}
+
+const SIDE_MARK: Record<Side['kind'], string> = { context: ' ', removed: '-', added: '+', empty: ' ' }
+
+// 地の色。テーマの差分の色に従う。
+const SIDE_BACKGROUND: Record<Side['kind'], string | undefined> = {
+  context: undefined,
+  removed: 'diffRemovedDimmed',
+  added: 'diffAddedDimmed',
+  empty: undefined,
+}
+
+function clockText(at: number) {
+  const d = new Date(at)
+  const two = (n: number) => String(n).padStart(2, '0')
+  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+}
+
+// PR テンプレートの <!-- --> は読む人に要らない。
+const stripComments = (body: string) => body.replace(/<!--[\s\S]*?-->/g, '').trim()
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await $.command.register({
+      name: 'pr-pane',
+      description: '今のブランチの PR をペインに出す（閉じたあと開き直す）',
+    })
+    void $.ui.open({ id: PANE, title: TITLE })
+    void refresh($)
+    $.clock.every(REFRESH_MS, () => refresh($))
+
+    return started
+  })
+
+  on('command.run', { command: 'pr-pane' }, async $ => {
+    await $.ui.open({ id: PANE, title: TITLE })
+    void refresh($)
+
+    return { text: 'PR のペインを開きました。' }
+  })
+
+  // push や PR の作成のすぐあとは、30 秒を待たずに取り直す。PR を作ったら、このセッションで作ったものとして覚える。
+  // { tool: 'Bash' } で絞ると、MCP の道具が多い環境で型が深くなりすぎて tsc が止まる。
+  on('tool.call', async ($, e, next) => {
+    const ran = await next(e)
+    const command = e.tool === 'Bash' ? (e as { command?: unknown }).command : undefined
+    const isBashCreate = typeof command === 'string' && /\bgh\s+pr\s+create\b/.test(command)
+    const isMcpCreate = /create_pull_request$/.test(e.tool)
+    if ((isBashCreate || isMcpCreate) && 'result' in ran) {
+      const answer = ran as { text?: string; result?: unknown }
+      const text = `${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`
+      const keys = createdPrs(text).map(f => `${f.repo}#${f.number}`)
+      if (keys.length > 0) {
+        await update($, created, now => [...now, ...keys.filter(k => !now.includes(k))])
+      }
+    }
+    if (
+      isMcpCreate ||
+      (typeof command === 'string' && /\bgit\s+push\b|\bgh\s+pr\b|\bgit\s+(checkout|switch)\b/.test(command))
+    ) {
+      void refresh($)
+    }
+
+    return ran
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button, Link, Markdown, Code } = $.ui.resolve(e)
+    const snap = await read($, snapshot)
+    const current = await read($, tab)
+    const chosen = await read($, selected)
+    const madeHere = new Set(await read($, created))
+
+    const refreshButton = (
+      <Button key="refresh" plain onPress={() => refresh($, true)}>
+        更新
+      </Button>
+    )
+
+    const tabs = (
+      <Box flexDirection="row" gap={2} marginTop={1}>
+        {TABS.map(one => (
+          <Button
+            key={`tab-${one}`}
+            plain
+            dimColor={one !== current}
+            onPress={() => showTab($, one)}
+          >
+            {one === current ? `[${TAB_LABEL[one]}]` : TAB_LABEL[one]}
+          </Button>
+        ))}
+      </Box>
+    )
+
+    const header = () => {
+      if (snap.kind === 'loading') return <Text dimColor>PR を取得しています…</Text>
+      if (snap.kind === 'ok') {
+        return (
+          <Box flexDirection="column">
+            <Link href={snap.pr.url}>
+              #{snap.pr.number} {snap.pr.title}
+            </Link>
+            {madeHere.has(prKey(snap.pr.url)) && <Text color="claude">★ このセッションで作った PR</Text>}
+          </Box>
+        )
+      }
+      if (snap.kind === 'none') return <Text>このブランチの PR はまだありません。</Text>
+      return <Text color="error">PR を取得できませんでした</Text>
+    }
+
+    const backButton =
+      chosen !== null ? (
+        <Button key="back-current" plain dimColor onPress={() => choose($, null)}>
+          ← 今のブランチの PR に戻る
+        </Button>
+      ) : null
+
+    // 今の PR が要るタブで、PR が取れていないときに出す。
+    const missing = (): JSX.Element | null => {
+      if (snap.kind === 'none') {
+        return (
+          <Box flexDirection="column">
+            {snap.branch !== '' && <Text dimColor>ブランチ: {snap.branch}</Text>}
+            <Text dimColor>ほかの PR は「一覧」から開けます。</Text>
+          </Box>
+        )
+      }
+      if (snap.kind === 'error') {
+        return (
+          <Text dimColor wrap="wrap">
+            {snap.message}
+          </Text>
+        )
+      }
+      return null
+    }
+
+    const prList = async (): Promise<JSX.Element> => {
+      const state = await read($, list)
+      if (state.kind === 'idle' || state.kind === 'loading') {
+        return <Text dimColor>PR の一覧を取得しています…</Text>
+      }
+      if (state.kind === 'error') {
+        return (
+          <Box flexDirection="column">
+            <Text color="error">一覧を取得できませんでした</Text>
+            <Text dimColor wrap="wrap">
+              {state.message}
+            </Text>
+          </Box>
+        )
+      }
+      if (state.items.length === 0) return <Text dimColor>開いている PR はありません。</Text>
+      const shownNumber = snap.kind === 'ok' ? snap.pr.number : null
+      // このセッションで作った PR を先に並べる。中の順は GitHub の返した順（新しい順）のまま。
+      const mine = state.items.filter(item => madeHere.has(prKey(item.url)))
+      const others = state.items.filter(item => !madeHere.has(prKey(item.url)))
+      const row = (item: (typeof state.items)[number], isMine: boolean) => {
+        const ci = CHECK_MARK[item.ci]
+        const review = REVIEW_LABEL[item.reviewDecision]
+        return (
+          <Box flexDirection="column" marginTop={1}>
+            <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
+              {item.number === shownNumber ? '● ' : ''}
+              {isMine ? <Text color="claude">★ </Text> : ''}
+              <Text color={ci.color}>{ci.mark}</Text> #{item.number} {item.title}
+            </Button>
+            <Text dimColor wrap="truncate-end">
+              {item.isDraft ? 'Draft · ' : ''}
+              {item.author !== '' ? `${item.author} · ` : ''}
+              {item.head}
+              {review ? ` · ${review.text}` : ''}
+            </Text>
+          </Box>
+        )
+      }
+      return (
+        <Box flexDirection="column">
+          <Text dimColor>
+            開いている PR {state.items.length} 件
+            {mine.length > 0 ? `（★ このセッションで作った ${mine.length} 件）` : ''}。押すとその PR を開く
+          </Text>
+          {state.isCut && <Text color="warning">多すぎるため、一部だけ出しています。</Text>}
+          {mine.map(item => row(item, true))}
+          {mine.length > 0 && others.length > 0 && (
+            <Box marginTop={1}>
+              <Text dimColor>── ほかの PR ──</Text>
+            </Box>
+          )}
+          {others.map(item => row(item, false))}
+        </Box>
+      )
+    }
+
+    const summary = (pr: PrInfo) => {
+      const review = REVIEW_LABEL[pr.reviewDecision]
+      const merge = pr.state === 'OPEN' ? MERGE_LABEL[pr.mergeState] : undefined
+      const checks = [...pr.checks].sort(
+        (a, b) => CHECK_ORDER.indexOf(a.result) - CHECK_ORDER.indexOf(b.result),
+      )
+      const count = (r: PrCheckResult) => pr.checks.filter(c => c.result === r).length
+      const stateColor =
+        pr.state === 'MERGED' ? 'merged' : pr.state === 'CLOSED' ? 'error' : 'success'
+      return (
+        <Box flexDirection="column">
+          <Box flexDirection="row" gap={1}>
+            <Text bold color={stateColor}>
+              {pr.isDraft && pr.state === 'OPEN' ? 'Draft' : STATE_LABEL[pr.state]}
+            </Text>
+            <Text dimColor>
+              {pr.head} → {pr.base}
+            </Text>
+          </Box>
+          <Box flexDirection="row" gap={1}>
+            <Text color="diffAdded">+{pr.additions}</Text>
+            <Text color="diffRemoved">−{pr.deletions}</Text>
+            <Text dimColor>{pr.changedFiles} ファイル</Text>
+          </Box>
+          {review && <Text color={review.color}>レビュー: {review.text}</Text>}
+          {merge && <Text color={merge.color}>マージ: {merge.text}</Text>}
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>
+              CI {count('success')}✓ {count('failure')}✗ {count('pending')}… {count('skipped')}–
+            </Text>
+            {pr.checks.length === 0 && <Text dimColor>チェックはありません。</Text>}
+            {checks.map(check => {
+              const { mark, color } = CHECK_MARK[check.result]
+              return (
+                <Box flexDirection="row" gap={1}>
+                  <Text color={color}>{mark}</Text>
+                  {check.url ? (
+                    <Link href={check.url}>{check.name}</Link>
+                  ) : (
+                    <Text wrap="truncate-end">{check.name}</Text>
+                  )}
+                </Box>
+              )
+            })}
+          </Box>
+        </Box>
+      )
+    }
+
+    const body = (pr: PrInfo) => {
+      const text = stripComments(pr.body)
+      return text === '' ? <Text dimColor>説明はありません。</Text> : <Markdown text={text} />
+    }
+
+    // 左に前、右に後。1 行を 1 つの Text にし、桁を揃えて区切り │ の位置を合わせる。
+    // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
+    // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
+    const splitPatch = (file: PrFile) => {
+      const rows = splitRows(file.patch)
+      const maxNo = rows.reduce(
+        (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
+        0,
+      )
+      const noWidth = String(maxNo).length
+      const half = Math.max(16, Math.floor((e.props.bodyColumns - 1) / 2))
+      const textWidth = half - noWidth - 3
+      const side = (one: Side) => (
+        <Text backgroundColor={SIDE_BACKGROUND[one.kind]}>
+          <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
+          {` ${SIDE_MARK[one.kind]} ${fit(one.text, textWidth)}`}
+        </Text>
+      )
+      return (
+        <Box flexDirection="column" overflowX="scroll">
+          {rows.map(row =>
+            row.kind === 'hunk' ? (
+              <Text dimColor wrap="truncate-end">
+                {row.text}
+              </Text>
+            ) : (
+              <Text mono wrap="truncate-end">
+                {side(row.left)}
+                <Text dimColor>│</Text>
+                {side(row.right)}
+              </Text>
+            ),
+          )}
+        </Box>
+      )
+    }
+
+    const diff = async (pr: PrInfo): Promise<JSX.Element> => {
+      const state = await read($, files)
+      const view = await read($, diffView)
+      const filesLink = <Link href={`${pr.url}/files`}>GitHub で差分を見る</Link>
+      if (state.kind === 'idle' || state.kind === 'loading') {
+        return <Text dimColor>変更したファイルを取得しています…</Text>
+      }
+      if (state.kind === 'error') {
+        return (
+          <Box flexDirection="column">
+            <Text color="error">差分を取得できませんでした</Text>
+            <Text dimColor wrap="wrap">
+              {state.message}
+            </Text>
+            {filesLink}
+          </Box>
+        )
+      }
+      const opened = new Set(await read($, openPaths))
+      const limit = await read($, fileLimit)
+      const toggle = (path: string) =>
+        update($, openPaths, paths =>
+          paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
+        )
+      const viewButton = (to: DiffView, label: string) => (
+        <Button key={`view-${to}`} plain dimColor={view !== to} onPress={() => update($, diffView, () => to)}>
+          {view === to ? `[${label}]` : label}
+        </Button>
+      )
+      return (
+        <Box flexDirection="column">
+          <Box flexDirection="row" gap={1}>
+            <Text dimColor>{state.files.length} ファイル</Text>
+            {filesLink}
+          </Box>
+          <Box flexDirection="row" gap={2}>
+            {viewButton('split', '左右に並べる')}
+            {viewButton('unified', 'まとめて出す')}
+          </Box>
+          {state.isListCut && (
+            <Text color="warning">ファイルが多いため、一部だけ出しています。</Text>
+          )}
+          {state.files.slice(0, limit).map(file => {
+            const isOpen = opened.has(file.path)
+            const status = FILE_STATUS[file.status]
+            return (
+              <Box flexDirection="column" marginTop={isOpen ? 1 : 0}>
+                <Button key={`file:${file.path}`} plain onPress={() => toggle(file.path)}>
+                  {isOpen ? '▾' : '▸'} {file.path}{' '}
+                  <Text color="diffAdded">+{file.additions}</Text>{' '}
+                  <Text color="diffRemoved">−{file.deletions}</Text>
+                  {status ? <Text dimColor> {status}</Text> : ''}
+                </Button>
+                {isOpen &&
+                  (file.patch === '' ? (
+                    <Text dimColor>差分が大きすぎるかバイナリのため、ここでは出せません。</Text>
+                  ) : (
+                    <Box flexDirection="column">
+                      {view === 'split' ? (
+                        splitPatch(file)
+                      ) : (
+                        <Code source={file.patch} format="diff" path={file.path} wrap="truncate-end" />
+                      )}
+                      {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
+                    </Box>
+                  ))}
+              </Box>
+            )
+          })}
+          {state.files.length > limit && (
+            <Button
+              key="more-files"
+              plain
+              onPress={() => update($, fileLimit, n => n + FILE_PAGE)}
+            >
+              ほか {state.files.length - limit} ファイル（{FILE_PAGE} 件ずつ出す）
+            </Button>
+          )}
+        </Box>
+      )
+    }
+
+    const content = async (): Promise<JSX.Element | null> => {
+      if (current === 'list') return prList()
+      if (snap.kind !== 'ok') return missing()
+      if (current === 'summary') return summary(snap.pr)
+      if (current === 'body') return body(snap.pr)
+      return diff(snap.pr)
+    }
+
+    const fetchedAt = snap.kind === 'loading' ? undefined : snap.fetchedAt
+
+    return (
+      <Box flexDirection="column">
+        {header()}
+        {backButton}
+        {tabs}
+        <Box flexDirection="column" marginTop={1}>
+          {await content()}
+        </Box>
+        <Box flexDirection="row" gap={1} marginTop={1}>
+          {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に取得</Text>}
+          {refreshButton}
+        </Box>
+      </Box>
+    )
+  })
+}

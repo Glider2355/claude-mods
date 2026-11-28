@@ -1,0 +1,328 @@
+import { expect, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+const PANE = {
+  plugin: 'pr-pane',
+  component: 'Pane',
+  requestId: 'pr-pane',
+  props: {
+    title: 'PR',
+    isFocused: false,
+    bodyColumns: 40,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 30 },
+    view: {},
+  },
+} as const
+
+const PR_JSON = JSON.stringify({
+  number: 42,
+  title: 'チャプターの一覧を直す',
+  url: 'https://github.com/o/r/pull/42',
+  state: 'OPEN',
+  isDraft: false,
+  headRefName: 'fix/chapters',
+  baseRefName: 'main',
+  additions: 10,
+  deletions: 3,
+  changedFiles: 2,
+  reviewDecision: 'CHANGES_REQUESTED',
+  mergeStateStatus: 'BLOCKED',
+  headRefOid: 'abc123',
+  body: '<!-- テンプレート -->\n## 変えたこと\n一覧の並びを直した',
+  statusCheckRollup: [
+    { __typename: 'CheckRun', name: 'Unit', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/o/r/runs/1' },
+    { __typename: 'CheckRun', name: 'E2E', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/o/r/runs/2' },
+    { __typename: 'CheckRun', name: 'Lint', status: 'IN_PROGRESS', conclusion: null },
+  ],
+})
+
+const ran = (exitCode: number, stdout: string, stderr = '') => ({
+  value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+})
+
+function engine(on: Parameters<TestBody>[1], answer: (argv: readonly string[]) => ReturnType<typeof ran>) {
+  on('command.register', () => ({ value: { command: 'pr-pane' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => answer(e.argv))
+}
+
+test('PR があれば、状態・レビュー・CI をどの画面にも出す', async ($, on) => {
+  engine(on, () => ran(0, PR_JSON))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
+    expect(await ui.find({ type: 'Text', text: /修正依頼あり/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /条件待ち/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 1✓ 1✗ 1… 0–')
+    await ui.unmount()
+  }
+})
+
+test('PR がないブランチでは、その旨とブランチ名を出す', async ($, on) => {
+  engine(on, argv =>
+    argv[0] === 'git'
+      ? ran(0, 'feat/new\n')
+      : ran(1, '', 'no pull requests found for branch "feat/new"'),
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /PR はまだありません/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^ブランチ:/ }))?.text).toBe('ブランチ: feat/new')
+  await ui.unmount()
+})
+
+test('gh が失敗したら、理由を出す', async ($, on) => {
+  engine(on, () => ran(4, '', 'To get started with GitHub CLI, please run:  gh auth login'))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /取得できませんでした/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /gh auth login/ })).toBeDefined()
+  await ui.unmount()
+})
+
+const FILE_LINES = [
+  JSON.stringify({ path: 'src/a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1,1 +1,1 @@\n-old\n+new', cut: false }),
+  JSON.stringify({ path: 'img/b.png', status: 'added', additions: 0, deletions: 0, patch: '', cut: false }),
+].join('\n')
+
+const ghWithFiles = (argv: readonly string[]) => (argv[1] === 'api' ? ran(0, FILE_LINES) : ran(0, PR_JSON))
+
+test('説明タブは PR の本文を、テンプレートのコメントを除いて出す', async ($, on) => {
+  engine(on, () => ran(0, PR_JSON))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'tab-body' })
+    const md = await ui.find({ type: 'Markdown' })
+    expect(md?.text).toContain('一覧の並びを直した')
+    expect(md?.text).not.toContain('テンプレート')
+    await ui.unmount()
+  }
+})
+
+test('差分タブはファイルを並べ、押したファイルの差分を開く', async ($, on) => {
+  engine(on, ghWithFiles)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'tab-diff' })
+    expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+
+    await ui.press({ key: 'view-unified' })
+    await ui.press({ key: 'file:src/a.ts' })
+    expect((await ui.find({ type: 'Code' }))?.text).toContain('+new')
+
+    await ui.press({ key: 'file:img/b.png' })
+    expect(await ui.find({ type: 'Text', text: /バイナリ/ })).toBeDefined()
+
+    await ui.press({ key: 'file:src/a.ts' })
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+    await ui.press({ key: 'file:img/b.png' })
+    await ui.press({ key: 'view-split' })
+    await ui.press({ key: 'tab-summary' })
+    await ui.unmount()
+  }
+})
+
+test('差分の出力が切れたら、切れた最後の行を捨てて一部だと知らせる', async ($, on) => {
+  engine(on, argv =>
+    argv[1] === 'api'
+      ? { value: { ...ran(0, `${FILE_LINES}\n{"path":"c.t`).value, isStdoutTruncated: true } }
+      : ran(0, PR_JSON),
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-diff' })
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /一部だけ/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('左右に並べると、前の行を左・後の行を右に揃え、消した行は赤・足した行は緑の地にする', async ($, on) => {
+  engine(on, ghWithFiles)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'tab-diff' })
+    await ui.press({ key: 'file:src/a.ts' })
+    // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+    const row = await ui.find({ type: 'Text', text: /│/ })
+    // 幅 40 の半分ずつ。左 19 桁・区切り・右 19 桁。
+    expect(row?.text).toBe(`1 - ${'old'.padEnd(15)}│1 + ${'new'.padEnd(15)}`)
+    const backgrounds = (await ui.findAll({ type: 'Text' })).map(text => text.props.backgroundColor).filter(Boolean)
+    expect(backgrounds).toEqual(['diffRemovedDimmed', 'diffAddedDimmed'])
+    await ui.press({ key: 'file:src/a.ts' })
+    await ui.unmount()
+  }
+})
+
+const LIST_JSON = JSON.stringify([
+  {
+    number: 42,
+    title: 'チャプターの一覧を直す',
+    url: 'https://github.com/o/r/pull/42',
+    headRefName: 'fix/chapters',
+    author: { login: 'alice' },
+    isDraft: false,
+    reviewDecision: 'APPROVED',
+    statusCheckRollup: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }],
+  },
+  {
+    number: 7,
+    title: '別の PR',
+    url: 'https://github.com/o/r/pull/7',
+    headRefName: 'feat/other',
+    author: { login: 'bob' },
+    isDraft: true,
+    reviewDecision: '',
+    statusCheckRollup: [],
+  },
+])
+
+test('一覧タブは開いている PR を並べ、押した PR を開き、今のブランチに戻れる', async ($, on) => {
+  const viewed: string[][] = []
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, LIST_JSON)
+    viewed.push([...argv])
+    return argv[3] === '7'
+      ? ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), number: 7, title: '別の PR' }))
+      : ran(0, PR_JSON)
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /開いている PR 2 件/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · 承認済み/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Draft · bob/ })).toBeDefined()
+
+  await ui.press({ key: 'pr:7' })
+  expect((await ui.find({ type: 'Link', text: /#7/ }))?.text).toContain('#7 別の PR')
+  expect(viewed.at(-1)).toContain('-R')
+  expect(viewed.at(-1)).toContain('o/r')
+
+  await ui.press({ key: 'back-current' })
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42')
+  expect(viewed.at(-1)?.[3]).toBe('fix/chapters')
+  await ui.unmount()
+})
+
+test('gh が無い場所（クラウド）では GitHub MCP から取る', async ($, on) => {
+  const calls: string[] = []
+  on('command.register', () => ({ value: { command: 'pr-pane' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'git') throw new Error('spawn gh ENOENT')
+    return ran(0, e.argv[1] === 'remote' ? 'http://local_proxy@127.0.0.1:1234/git/o/r\n' : 'fix/chapters\n')
+  })
+  on('mcp.call', (_, e) => {
+    calls.push(`${e.tool}:${String(e.args.method ?? '')}`)
+    const reply = (value: unknown) => ({
+      value: { content: [{ type: 'text' as const, text: JSON.stringify(value) }], isError: false },
+    })
+    if (e.tool === 'list_pull_requests') {
+      return reply([{ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: { ref: 'fix/chapters' }, user: { login: 'alice' } }])
+    }
+    if (e.args.method === 'get_check_runs') {
+      return reply({ total_count: 1, check_runs: [{ name: 'Unit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/o/r/runs/1' }] })
+    }
+    if (e.args.method === 'get_files') {
+      return reply([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1,1 +1,1 @@\n-old\n+new' }])
+    }
+    return reply({
+      number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', body: '本文', state: 'open', draft: false, merged: false,
+      head: { ref: 'fix/chapters', sha: 'abc' }, base: { ref: 'main' }, additions: 1, deletions: 1, changed_files: 1, mergeable_state: 'clean',
+    })
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
+  expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 1✓ 0✗ 0… 0–')
+  expect(await ui.find({ type: 'Text', text: /マージできる/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-diff' })
+  await ui.press({ key: 'file:src/a.ts' })
+  expect((await ui.find({ type: 'Text', text: /│/ }))?.text).toContain('new')
+
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
+  expect(calls).toContain('pull_request_read:get_files')
+  await ui.unmount()
+})
+
+test('このセッションで gh pr create した PR は、一覧の先頭に ★ を付けて出し、概要にも出す', async ($, on) => {
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, LIST_JSON)
+    return argv[3] === '7'
+      ? ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), number: 7, title: '別の PR', url: 'https://github.com/o/r/pull/7' }))
+      : ran(0, PR_JSON)
+  })
+  on('tool.call', () => ({
+    result: { stdout: 'https://github.com/o/r/pull/7\n', stderr: '', interrupted: false },
+    text: 'https://github.com/o/r/pull/7',
+  }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  // 道具の型を全部ほどくと tsc が深すぎて止まるので、呼び口だけ緩める。
+  const callTool = $.tool.call as unknown as (call: { tool: string; command: string }) => Promise<unknown>
+  await callTool({ tool: 'Bash', command: 'gh pr create --title t --body b' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
+  const buttons = await ui.findAll({ type: 'Button', text: /#\d+/ })
+  expect(buttons[0]?.text).toContain('★')
+  expect(buttons[0]?.text).toContain('#7')
+  expect(buttons[1]?.text).not.toContain('★')
+
+  await ui.press({ key: 'pr:7' })
+  expect(await ui.find({ type: 'Text', text: /このセッションで作った PR/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST）で取る', async ($, on) => {
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'http://local_proxy@127.0.0.1:1234/git/o/r\n' : 'fix/chapters\n')
+    if (argv[1] === 'pr') return ran(1, '', 'HTTP 403: GraphQL requests are not allowed (https://api.github.com/graphql)')
+    const path = String(argv[2])
+    if (path.includes('/pulls?head=')) return ran(0, JSON.stringify([{ number: 42 }]))
+    if (path.includes('/check-runs')) {
+      return ran(0, JSON.stringify({ check_runs: [{ name: 'Unit', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/o/r/runs/1' }] }))
+    }
+    if (path.includes('/pulls?state=open')) {
+      return ran(0, JSON.stringify({ number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', draft: false, head: 'fix/chapters', user: 'alice' }))
+    }
+    if (path.includes('/files')) return ran(0, FILE_LINES)
+    return ran(0, JSON.stringify({
+      number: 42, title: 'チャプターの一覧を直す', html_url: 'https://github.com/o/r/pull/42', body: '', state: 'open', draft: false, merged: false,
+      head: { ref: 'fix/chapters', sha: 'abc' }, base: { ref: 'main' }, additions: 1, deletions: 1, changed_files: 2, mergeable_state: 'blocked',
+    }))
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
+  expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 0✓ 1✗ 0… 0–')
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters/ })).toBeDefined()
+  await ui.press({ key: 'tab-diff' })
+  expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
+  await ui.unmount()
+})

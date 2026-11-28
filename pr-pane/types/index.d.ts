@@ -1,0 +1,88 @@
+export type PrCheckResult = 'success' | 'failure' | 'pending' | 'skipped'
+
+export type PrCheck = { name: string; result: PrCheckResult; url?: string }
+
+export type PrInfo = {
+  number: number
+  title: string
+  url: string
+  body: string
+  state: 'OPEN' | 'CLOSED' | 'MERGED'
+  isDraft: boolean
+  head: string
+  headSha: string
+  base: string
+  additions: number
+  deletions: number
+  changedFiles: number
+  reviewDecision: string
+  mergeState: string
+  checks: PrCheck[]
+}
+
+export type PrSnapshot =
+  | { kind: 'loading' }
+  | { kind: 'none'; branch: string; fetchedAt: number }
+  | { kind: 'error'; message: string; fetchedAt: number }
+  | { kind: 'ok'; pr: PrInfo; fetchedAt: number }
+
+export type PrTab = 'list' | 'summary' | 'body' | 'diff'
+
+export type PrFile = {
+  path: string
+  status: string
+  additions: number
+  deletions: number
+  patch: string
+  isPatchCut: boolean
+}
+
+export type PrFiles =
+  | { kind: 'idle' }
+  | { kind: 'loading'; prNumber: number; headSha: string }
+  | { kind: 'error'; prNumber: number; headSha: string; message: string }
+  | {
+      kind: 'ok'
+      prNumber: number
+      headSha: string
+      files: PrFile[]
+      isListCut: boolean
+      fetchedAt: number
+    }
+
+export type PrListItem = {
+  number: number
+  title: string
+  url: string
+  head: string
+  author: string
+  isDraft: boolean
+  reviewDecision: string
+  ci: PrCheckResult | 'none'
+}
+
+export type PrList =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string; fetchedAt: number }
+  | { kind: 'ok'; items: PrListItem[]; isCut: boolean; fetchedAt: number }
+
+export type DiffView = 'split' | 'unified'
+
+declare module 'claude-code' {
+  interface PluginState {
+    'pr-pane': {
+      snapshot: Shaped<PrSnapshot>
+      tab: Shaped<PrTab>
+      files: Shaped<PrFiles>
+      openPaths: Shaped<string[]>
+      fileLimit: Shaped<number>
+      list: Shaped<PrList>
+      // null は「今のブランチの PR」。一覧で選んだら番号が入る。
+      selected: Shaped<number | null>
+      diffView: Shaped<DiffView>
+      // このセッションで作った PR。"owner/repo#番号" で持つ。
+      created: Shaped<string[]>
+    }
+  }
+}
