@@ -168,7 +168,15 @@ test('差分タブの上にフォルダのツリーを出し、フォルダを�
 
   const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-diff' })
-  const labels = async () => (await ui.findAll({ type: 'Button' })).filter(b => /^(dir|tree):/.test(String(b.props.key))).map(b => b.text)
+  // ツリーの 1 行は横並びの Box。中の要素の文字を、空白でつないで読む。
+  type Drawn = { type: string; props?: Record<string, unknown>; children?: (Drawn | string)[] }
+  const textOf = (node: Drawn | string): string =>
+    typeof node === 'string' ? node : (node.children ?? []).map(textOf).join('')
+  const isTreeButton = (node: Drawn | string) =>
+    typeof node !== 'string' && node.type === 'Button' && /^(dir|tree):/.test(String(node.props?.key))
+  const treeBoxes = async () =>
+    ((await ui.findAll({ type: 'Box' })) as unknown as Drawn[]).filter(box => (box.children ?? []).some(isTreeButton))
+  const labels = async () => (await treeBoxes()).map(box => (box.children ?? []).map(textOf).join(' '))
   // 中がフォルダ 1 つだけのフォルダはつなげる。フォルダが先、ファイルが後。段は │ で下げる。
   expect(await labels()).toEqual([
     '▾ pkg/app',
@@ -180,10 +188,26 @@ test('差分タブの上にフォルダのツリーを出し、フォルダを�
     '│ │ − main.test.ts −4',
     '● README.md +1 −1',
   ])
+  // 印と増減は、ボタンの外の Text に色を付けて置く（アプリはボタンの中の Text に色を付けない）。
+  const mainRow = (await treeBoxes()).find(box => (box.children ?? []).some(c => textOf(c) === 'main.ts'))
+  expect((mainRow?.children ?? []).map(c => (typeof c === 'string' ? 'string' : [c.type, c.props?.color ?? null, textOf(c)]))).toEqual([
+    ['Text', null, '│ │'],
+    ['Text', 'warning', '●'],
+    ['Button', null, 'main.ts'],
+    ['Text', 'diffAdded', '+3'],
+    ['Text', 'diffRemoved', '−1'],
+  ])
   // 下の差分も、ツリーと同じ順に並ぶ。
   const heads = (await ui.findAll({ type: 'Button' })).filter(b => String(b.props.key).startsWith('file:')).map(b => b.props.key)
   expect(heads).toEqual(['file:pkg/app/src/util/new.ts', 'file:pkg/app/src/main.ts', 'file:pkg/app/test/main.test.ts', 'file:README.md'])
-  expect((await ui.find({ key: 'file:pkg/app/src/main.ts' }))?.text).toBe('▾ pkg/app/src/main.ts +3 −1 ■■■■□')
+  // 見出しも同じ。押せるのは道だけで、増減と升（■■■■□）は色の付いた Text。
+  expect((await ui.find({ key: 'file:pkg/app/src/main.ts' }))?.text).toBe('▾ pkg/app/src/main.ts')
+  const headRow = ((await ui.findAll({ type: 'Box' })) as unknown as Drawn[]).find(box =>
+    (box.children ?? []).some(c => typeof c !== 'string' && c.props?.key === 'file:pkg/app/src/main.ts'),
+  )
+  expect((headRow?.children ?? []).map(textOf).join(' ')).toBe('▾ pkg/app/src/main.ts +3 −1 ■■■■□')
+  const colored = (await ui.findAll({ type: 'Text' })).filter(text => /^[■□]+$/.test(text.text)).slice(0, 3)
+  expect(colored.map(text => [text.text, text.props.color ?? null])).toEqual([['■■', 'diffAdded'], ['□□□', null], ['■■■', 'diffAdded']])
 
   await ui.press({ key: 'dir:pkg/app/src' })
   expect(await labels()).toEqual(['▾ pkg/app', '│ ▸ src 2 ファイル', '│ ▾ test', '│ │ − main.test.ts −4', '● README.md +1 −1'])
@@ -545,9 +569,11 @@ test('差分の行の文字は、入れ子の 3 段目までに置く（アプ�
   expect(depthOf(tree, /^1 - old$/)).toBe(3)
   expect(depthOf(tree, /^1 \+ new$/)).toBe(3)
   expect(depthOf(tree, /^@@ /)).toBe(1)
-  // ツリーの行と、ファイルの見出しの中の文字も 3 段目まで。
-  expect(depthOf(tree, /^a\.ts$/)).toBe(3)
-  expect(depthOf(tree, /^▾ /)).toBe(2)
+  // ツリーの行は Box（1）→ 行の Box（2）→ ボタン（3）。開いたファイルの太字の名前だけ 4 段目。
+  // 一覧タブのボタンの中の文字（5 段目）より浅い。
+  expect(depthOf(tree, /^a\.ts$/)).toBe(4)
+  expect(depthOf(tree, /^▾ /)).toBe(3)
+  expect(depthOf(tree, /^●$/)).toBe(3)
   await ui.press({ key: 'view-unified' })
   const code = (await ui.drawn()) as unknown as Drawn
   expect((code.children ?? []).some(child => typeof child !== 'string' && child.type === 'Code')).toBe(true)

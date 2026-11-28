@@ -761,26 +761,33 @@ export const register: Register = on => {
         // フォルダのツリー。段は │ で下げる（空白や余白で下げると、画面によって詰められる）。
         // フォルダを押すと畳み、ファイルを押すとその差分へ飛ぶ。開いているファイルは太字。
         // 増減は、0 でないほうだけを出す（足しただけのファイルに −0 を付けない）。
-        const guide = (depth: number) => (depth > 0 ? <Text dimColor>{'│ '.repeat(depth)}</Text> : '')
+        //
+        // 1 行は横並びの Box。押せるのは名前だけにして、印と増減はボタンの外の Text に置く。
+        // アプリはボタンの中の Text に色を付けない（印も増減も白く出る）。
+        const guide = (depth: number) => depth > 0 && <Text dimColor>{'│ '.repeat(depth).trimEnd()}</Text>
         const tree = (
           <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
             {treeRows(state.files, closed).map(row =>
               row.kind === 'dir' ? (
-                <Button key={`dir:${row.path}`} plain onPress={() => toggleDir(row.path)}>
+                <Box flexDirection="row" gap={1}>
                   {guide(row.depth)}
-                  {row.isOpen ? '▾' : '▸'} {row.name}
-                  {row.isOpen ? '' : <Text dimColor> {row.fileCount} ファイル</Text>}
-                </Button>
+                  <Button key={`dir:${row.path}`} plain onPress={() => toggleDir(row.path)}>
+                    {row.isOpen ? '▾' : '▸'} {row.name}
+                  </Button>
+                  {!row.isOpen && <Text dimColor>{row.fileCount} ファイル</Text>}
+                </Box>
               ) : (
-                <Button key={`tree:${row.path}`} plain onPress={() => jump(row.path)}>
+                <Box flexDirection="row" gap={1}>
                   {guide(row.depth)}
                   <Text color={(FILE_MARK[row.file.status] ?? MODIFIED_MARK).color}>
                     {(FILE_MARK[row.file.status] ?? MODIFIED_MARK).mark}
-                  </Text>{' '}
-                  {opened.has(row.path) ? <Text bold>{row.name}</Text> : row.name}
-                  {row.file.additions > 0 ? <Text color="diffAdded"> +{row.file.additions}</Text> : ''}
-                  {row.file.deletions > 0 ? <Text color="diffRemoved"> −{row.file.deletions}</Text> : ''}
-                </Button>
+                  </Text>
+                  <Button key={`tree:${row.path}`} plain onPress={() => jump(row.path)}>
+                    {opened.has(row.path) ? <Text bold>{row.name}</Text> : row.name}
+                  </Button>
+                  {row.file.additions > 0 && <Text color="diffAdded">+{row.file.additions}</Text>}
+                  {row.file.deletions > 0 && <Text color="diffRemoved">−{row.file.deletions}</Text>}
+                </Box>
               ),
             )}
           </Box>
@@ -793,22 +800,31 @@ export const register: Register = on => {
           const status = FILE_STATUS[file.status]
           const blocks = statBlocks(file.additions, file.deletions)
           const dir = dirName(file.path)
-          const button = (
+          // 見出しも横並びの Box。押せるのは道だけで、増減と升はボタンの外に置く（色を付けるため）。
+          const parts = [
             <Button key={`file:${file.path}`} plain onPress={() => toggle(file.path)}>
               {isOpen ? '▾' : '▸'} {dir !== '' ? <Text dimColor>{dir}</Text> : ''}
               <Text bold>{baseName(file.path)}</Text>
-              {file.additions > 0 ? <Text color="diffAdded"> +{file.additions}</Text> : ''}
-              {file.deletions > 0 ? <Text color="diffRemoved"> −{file.deletions}</Text> : ''}{' '}
-              {blocks.added > 0 ? <Text color="diffAdded">{'■'.repeat(blocks.added)}</Text> : ''}
-              {blocks.removed > 0 ? <Text color="diffRemoved">{'■'.repeat(blocks.removed)}</Text> : ''}
-              {blocks.neutral > 0 ? <Text dimColor>{'□'.repeat(blocks.neutral)}</Text> : ''}
-              {status ? <Text dimColor> {status}</Text> : ''}
-            </Button>
-          )
-          if (!isOpen) return [<Box flexDirection="column">{button}</Box>]
+            </Button>,
+            file.additions > 0 && <Text color="diffAdded">+{file.additions}</Text>,
+            file.deletions > 0 && <Text color="diffRemoved">−{file.deletions}</Text>,
+            <Box flexDirection="row">
+              {blocks.added > 0 && <Text color="diffAdded">{'■'.repeat(blocks.added)}</Text>}
+              {blocks.removed > 0 && <Text color="diffRemoved">{'■'.repeat(blocks.removed)}</Text>}
+              {blocks.neutral > 0 && <Text dimColor>{'□'.repeat(blocks.neutral)}</Text>}
+            </Box>,
+            status !== undefined && <Text dimColor>{status}</Text>,
+          ]
+          if (!isOpen) {
+            return [
+              <Box flexDirection="row" gap={1}>
+                {parts}
+              </Box>,
+            ]
+          }
           const head = (
-            <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor="subtle" paddingX={1}>
-              {button}
+            <Box flexDirection="row" gap={1} marginTop={1} borderStyle="round" borderColor="subtle" paddingX={1}>
+              {parts}
             </Box>
           )
           if (file.patch === '') {
