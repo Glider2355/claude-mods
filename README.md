@@ -33,6 +33,10 @@ claude plugin install context-pane --marketplace Glider2355/claude-mods
 
 claude.ai（クラウドのセッションでも使う）: プラグインのページの「追加」→「マーケットプレイスを追加」に `Glider2355/claude-mods` を入れる。
 
+## デスクトップアプリから開く
+
+デスクトップアプリでは、会話の上で右クリックしたメニューに「PR のペインを開く」「コンテキストのペインを開く」が出る。ペインを閉じたあとも、`/pr-pane`・`/context-pane` と打たずに開き直せる。
+
 ## pr-pane
 
 上のタブは `PR`・`Issue`・`担当` の 3 つ。PR を 1 つ選んだ先に `概要`（状態・CI・説明）と `差分` が出る。初めは、今のブランチの PR の概要を出す。「← PR の一覧」か上の `PR` で一覧に戻る。

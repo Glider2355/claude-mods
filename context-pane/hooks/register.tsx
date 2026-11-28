@@ -247,6 +247,21 @@ export const register: Register = on => {
     return started
   })
 
+  // デスクトップアプリで、会話の上を右クリックしたメニューから開けるようにする（/context-pane と打たなくてよい）。
+  on('ui.render', { component: 'ContextMenu' }, ($, e) => {
+    const { Button, Text } = $.ui.resolve(e)
+    const open = async () => {
+      await $.ui.open({ id: PANE, title: TITLE, focus: true })
+      void catchUp($)
+    }
+
+    return (
+      <Button key="open-context-pane" onPress={() => void open().catch(() => undefined)}>
+        コンテキストのペインを開く <Text dimColor>読んだもの・ウィンドウの使用量</Text>
+      </Button>
+    )
+  })
+
   on('command.run', { command: 'context-pane' }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
     void catchUp($)
