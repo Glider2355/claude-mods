@@ -59,7 +59,12 @@ export type PrListItem = {
   isDraft: boolean
   reviewDecision: string
   ci: PrCheckResult | 'none'
+  // 本文に書かれた Claude Code のセッションの ID（session_ を除いた形）。
+  sessions: string[]
 }
+
+// このセッションが create_session で作った子セッション。branch は outcome_branch（無ければ ''）。
+export type ChildSession = { id: string; branch: string }
 
 export type PrList =
   | { kind: 'idle' }
@@ -77,12 +82,17 @@ declare module 'claude-code' {
       files: Shaped<PrFiles>
       openPaths: Shaped<string[]>
       fileLimit: Shaped<number>
+      // 開いたファイルごとの、出す行の数。無いファイルは ROW_PAGE 行。
+      rowLimits: Shaped<Record<string, number>>
       list: Shaped<PrList>
       // null は「今のブランチの PR」。一覧で選んだら番号が入る。
       selected: Shaped<number | null>
       diffView: Shaped<DiffView>
       // このセッションで作った PR。"owner/repo#番号" で持つ。
       created: Shaped<string[]>
+      // このセッションのサブエージェントが作った PR。"owner/repo#番号" で持つ。
+      childCreated: Shaped<string[]>
+      children: Shaped<ChildSession[]>
     }
   }
 }

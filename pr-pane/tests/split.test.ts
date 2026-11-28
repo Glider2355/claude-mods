@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { createdPrs, parseRemote } from '../hooks/github'
-import { fit, splitRows } from '../hooks/split'
+import { createdPrs, parseRemote, sessionIds } from '../hooks/github'
+import { cutPatch, splitRows } from '../hooks/split'
 
 test('消した行と足した行を左右の組にし、余りは片側を空ける', () => {
   const rows = splitRows('@@ -10,3 +10,4 @@ fn\n a\n-b\n-c\n+B\n+C\n+D\n\\ No newline at end of file')
@@ -12,12 +12,6 @@ test('消した行と足した行を左右の組にし、余りは片側を空�
     { kind: 'line', left: { no: 12, text: 'c', kind: 'removed' }, right: { no: 12, text: 'C', kind: 'added' } },
     { kind: 'line', left: { no: null, text: '', kind: 'empty' }, right: { no: 13, text: 'D', kind: 'added' } },
   ])
-})
-
-test('全角は 2 桁と数えて揃え、はみ出す行は … で切る', () => {
-  expect(fit('あい', 6)).toBe('あい  ')
-  expect(fit('abcdefgh', 5)).toBe('abcd…')
-  expect(fit('あいう', 5)).toBe('あい…')
 })
 
 test('GitHub・SSH・クラウドの中継のどのリモートからも owner/repo を取る', () => {
@@ -33,4 +27,21 @@ test('作った PR の URL を、重ねずに拾う', () => {
     { repo: 'o/r', number: 7 },
     { repo: 'o/r', number: 8 },
   ])
+})
+
+test('PR の本文・環境・create_session の答えから、セッションの ID を前置きを除いて拾う', () => {
+  expect(sessionIds('https://claude.ai/code/session_01AbCdEfGh\nhttps://claude.ai/code/session_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
+  expect(sessionIds('cse_01AbCdEfGh')).toEqual(['01AbCdEfGh'])
+  expect(sessionIds('my_session_x と env_01AbCdEfGh は違う')).toEqual([])
+})
+
+test('patch を途中で切ったら、最後の hunk の行数を残した行に合わせる', () => {
+  const patch = '@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,4 +10,5 @@ fn\n c\n-d\n+D\n+E\n e'
+  expect(cutPatch(patch, 100)).toBe(patch)
+  expect(cutPatch(patch, 7)).toBe('@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,2 +10,1 @@ fn\n c\n-d')
+  expect(splitRows(cutPatch(patch, 7)).at(-1)).toEqual({
+    kind: 'line',
+    left: { no: 11, text: 'd', kind: 'removed' },
+    right: { no: null, text: '', kind: 'empty' },
+  })
 })

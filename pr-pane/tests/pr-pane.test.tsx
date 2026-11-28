@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 const PANE = {
@@ -14,6 +14,20 @@ const PANE = {
     view: {},
   },
 } as const
+
+type Surface = 'terminal' | 'desktop'
+
+// テストの環境の型には setTimeout が無いが、動く。
+const later = (globalThis as unknown as { setTimeout: (fn: (v?: unknown) => void, ms: number) => void }).setTimeout
+
+// 取得は session.start で始まり、描き直しはそのあとに来る。「取得しています」が消えるまで待つ。
+async function mountReady($: Parameters<TestBody>[0], surface: Surface) {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  for (let i = 0; i < 200 && (await ui.find({ type: 'Text', text: /PR を取得しています/ })); i++) {
+    await new Promise(resolve => later(resolve, 5))
+  }
+  return ui
+}
 
 const PR_JSON = JSON.stringify({
   number: 42,
@@ -54,7 +68,7 @@ test('PR があれば、状態・レビュー・CI をどの画面にも出す',
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountReady($, surface)
     expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
     expect(await ui.find({ type: 'Text', text: /修正依頼あり/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /条件待ち/ })).toBeDefined()
@@ -71,7 +85,7 @@ test('PR がないブランチでは、その旨とブランチ名を出す', as
   )
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   expect(await ui.find({ type: 'Text', text: /PR はまだありません/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^ブランチ:/ }))?.text).toBe('ブランチ: feat/new')
   await ui.unmount()
@@ -81,7 +95,7 @@ test('gh が失敗したら、理由を出す', async ($, on) => {
   engine(on, () => ran(4, '', 'To get started with GitHub CLI, please run:  gh auth login'))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   expect(await ui.find({ type: 'Text', text: /取得できませんでした/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /gh auth login/ })).toBeDefined()
   await ui.unmount()
@@ -99,7 +113,7 @@ test('説明タブは PR の本文を、テンプレートのコメントを除�
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-body' })
     const md = await ui.find({ type: 'Markdown' })
     expect(md?.text).toContain('一覧の並びを直した')
@@ -113,7 +127,7 @@ test('差分タブはファイルを並べ、押したファイルの差分を�
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
     expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
@@ -142,7 +156,7 @@ test('差分の出力が切れたら、切れた最後の行を捨てて一部�
   )
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /一部だけ/ })).toBeDefined()
@@ -154,16 +168,26 @@ test('左右に並べると、前の行を左・後の行を右に揃え、消�
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountReady($, surface)
     await ui.press({ key: 'tab-diff' })
     await ui.press({ key: 'file:src/a.ts' })
     // 行ごとに Code を置くと枠とコピーボタンが付くので、左右の表示では使わない。
     expect(await ui.find({ type: 'Code' })).toBeUndefined()
-    const row = await ui.find({ type: 'Text', text: /│/ })
-    // 幅 40 の半分ずつ。左 19 桁・区切り・右 19 桁。
-    expect(row?.text).toBe(`1 - ${'old'.padEnd(15)}│1 + ${'new'.padEnd(15)}`)
-    const backgrounds = (await ui.findAll({ type: 'Text' })).map(text => text.props.backgroundColor).filter(Boolean)
-    expect(backgrounds).toEqual(['diffRemovedDimmed', 'diffAddedDimmed'])
+    // 1 行は横並びの Box。左の半分と右の半分を、幅 50% ずつの Box で並べる。
+    // アプリは Text の中の Text を描かないことがあるので、半分は 1 つの Text だけ。
+    const row = (await ui.findAll({ type: 'Box' })).find(box => box.props.flexDirection === 'row' && /old/.test(box.text))
+    type Drawn = { type: string; children: (Drawn | string)[] }
+    const halvesOfRow = (row?.children ?? []) as Drawn[]
+    expect(halvesOfRow.map(half => half.type)).toEqual(['Box', 'Box'])
+    for (const half of halvesOfRow) {
+      const inner = half.children as Drawn[]
+      expect(inner.map(one => [one.type, one.children.every(c => typeof c === 'string')])).toEqual([['Text', true]])
+    }
+    const halves = (await ui.findAll({ type: 'Box' })).filter(box => box.props.width === '50%')
+    expect(halves.map(box => [box.text, box.props.backgroundColor])).toEqual([
+      ['1 - old', 'diffRemovedDimmed'],
+      ['1 + new', 'diffAddedDimmed'],
+    ])
     await ui.press({ key: 'file:src/a.ts' })
     await ui.unmount()
   }
@@ -204,7 +228,7 @@ test('一覧タブは開いている PR を並べ、押した PR を開き、今
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 2 件/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /alice · fix\/chapters · 承認済み/ })).toBeDefined()
@@ -252,14 +276,14 @@ test('gh が無い場所（クラウド）では GitHub MCP から取る', async
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
   expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 1✓ 0✗ 0… 0–')
   expect(await ui.find({ type: 'Text', text: /マージできる/ })).toBeDefined()
 
   await ui.press({ key: 'tab-diff' })
   await ui.press({ key: 'file:src/a.ts' })
-  expect((await ui.find({ type: 'Text', text: /│/ }))?.text).toContain('new')
+  expect((await ui.find({ type: 'Text', text: /^1 \+ new$/ }))?.text).toBe('1 + new')
 
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /開いている PR 1 件/ })).toBeDefined()
@@ -284,7 +308,7 @@ test('このセッションで gh pr create した PR は、一覧の先頭に �
   const callTool = $.tool.call as unknown as (call: { tool: string; command: string }) => Promise<unknown>
   await callTool({ tool: 'Bash', command: 'gh pr create --title t --body b' })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   await ui.press({ key: 'tab-list' })
   expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件/ })).toBeDefined()
   const buttons = await ui.findAll({ type: 'Button', text: /#\d+/ })
@@ -317,7 +341,7 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountReady($, 'desktop')
   expect((await ui.find({ type: 'Link', text: /#42/ }))?.text).toContain('#42 チャプターの一覧を直す')
   expect((await ui.find({ type: 'Text', text: /^CI / }))?.text).toBe('CI 0✓ 1✗ 0… 0–')
   await ui.press({ key: 'tab-list' })
@@ -325,4 +349,83 @@ test('クラウドの中継が gh pr（GraphQL）を断ったら、gh api（REST
   await ui.press({ key: 'tab-diff' })
   expect(await ui.find({ type: 'Text', text: /^2 ファイル/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('子セッション（サブエージェントか create_session で作ったセッション）の PR は ◆ を付けて、このセッションの ★ の次に出す', async ($, on) => {
+  const item = (number: number, head: string, body: string) => ({
+    number,
+    title: `PR ${number}`,
+    url: `https://github.com/o/r/pull/${number}`,
+    headRefName: head,
+    author: { login: 'claude' },
+    isDraft: false,
+    reviewDecision: '',
+    statusCheckRollup: [],
+    body,
+  })
+  const list = JSON.stringify([
+    item(11, 'feat/someone', '人の PR'),
+    item(10, 'claude/child-work', '本文にセッションの URL が無い'),
+    item(9, 'claude/other', '🤖 Generated\n\nhttps://claude.ai/code/session_CHILDSESS01'),
+    item(8, 'claude/sub', 'サブエージェントが作った\n\nhttps://claude.ai/code/session_OWNSESSION01'),
+    item(7, 'claude/mine', '前に作った\n\nhttps://claude.ai/code/session_OWNSESSION01'),
+  ])
+  engine(on, argv => {
+    if (argv[0] === 'git') return ran(0, argv[1] === 'remote' ? 'git@github.com:o/r.git\n' : 'fix/chapters\n')
+    if (argv[2] === 'list') return ran(0, list)
+    const number = Number(argv[3] ?? 42)
+    const one = JSON.parse(list).find((pr: { number: number }) => pr.number === number)
+    return ran(0, JSON.stringify({ ...JSON.parse(PR_JSON), ...(one ?? {}), number: Number.isNaN(number) ? 42 : number }))
+  })
+  mock.env(on, { CLAUDE_CODE_REMOTE_SESSION_ID: 'cse_OWNSESSION01' })
+  on('tool.call', (_, e) =>
+    e.tool === 'mcp__claude-code-remote__create_session'
+      ? { result: { content: [{ type: 'text', text: '{"session_id":"session_CHILDSESS01","status":"running"}' }] }, text: '' }
+      : { result: { stdout: 'https://github.com/o/r/pull/8\n', stderr: '', interrupted: false }, text: 'https://github.com/o/r/pull/8' },
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const callTool = $.tool.call as unknown as (call: Record<string, unknown>) => Promise<unknown>
+  await callTool({ tool: 'mcp__claude-code-remote__create_session', prompt: 'やって', outcome_branch: 'claude/child-work' })
+  await callTool({ tool: 'Bash', command: 'gh pr create --title t --body b', agentId: 'agent-1' })
+
+  const ui = await mountReady($, 'desktop')
+  await ui.press({ key: 'tab-list' })
+  expect(await ui.find({ type: 'Text', text: /★ このセッションで作った 1 件・◆ 子セッションで作った 3 件/ })).toBeDefined()
+  const buttons = (await ui.findAll({ type: 'Button', text: /#\d+/ })).map(b => b.text)
+  expect(buttons[0]).toMatch(/★.*#7/)
+  expect(buttons.slice(1, 4).every(text => text.includes('◆'))).toBe(true)
+  expect(buttons.slice(1, 4).join(' ')).toMatch(/#10.*#9.*#8/)
+  expect(buttons[4]).toMatch(/#11/)
+  expect(buttons[4]).not.toMatch(/[★◆]/)
+
+  await ui.press({ key: 'pr:9' })
+  expect(await ui.find({ type: 'Text', text: /◆ 子セッションで作った PR/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('大きな差分は 120 行ずつ出し、押すと続きを出す', async ($, on) => {
+  const body = Array.from({ length: 150 }, (_, i) => `+line ${i + 1}`).join('\n')
+  const big = JSON.stringify({ path: 'big.ts', status: 'added', additions: 150, deletions: 0, patch: `@@ -0,0 +1,150 @@\n${body}`, cut: false })
+  engine(on, argv => (argv[1] === 'api' ? ran(0, big) : ran(0, PR_JSON)))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  // 出す行の数はセッションの値なので、画面を替えても引き継ぐ。ここではアプリの画面で見る。
+  {
+    const ui = await mountReady($, 'desktop')
+    await ui.press({ key: 'tab-diff' })
+    await ui.press({ key: 'file:big.ts' })
+    // @@ の 1 行と、足した 119 行。
+    expect(await ui.find({ type: 'Text', text: /^119 \+ line 119$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /line 120$/ })).toBeUndefined()
+    expect((await ui.find({ key: 'more-rows:big.ts' }))?.text).toContain('ほか 31 行')
+    await ui.press({ key: 'more-rows:big.ts' })
+    expect(await ui.find({ type: 'Text', text: /^150 \+ line 150$/ })).toBeDefined()
+    expect(await ui.find({ key: 'more-rows:big.ts' })).toBeUndefined()
+
+    await ui.press({ key: 'view-unified' })
+    expect((await ui.find({ type: 'Code' }))?.text).toContain('+line 150')
+    await ui.press({ key: 'view-split' })
+    await ui.press({ key: 'file:big.ts' })
+    await ui.unmount()
+  }
 })

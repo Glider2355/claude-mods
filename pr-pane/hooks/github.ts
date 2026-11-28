@@ -42,6 +42,7 @@ const LIST_FIELDS = [
   'isDraft',
   'reviewDecision',
   'statusCheckRollup',
+  'body',
 ].join(',')
 
 export const errorText = (error: unknown) =>
@@ -268,6 +269,7 @@ function restToPrInfo(raw: Json, runs: Json[]): PrInfo {
 }
 
 const restToListItem = (raw: Json): PrListItem => ({
+  sessions: Array.isArray(raw.sessions) ? sessionIds(raw.sessions.join(' ')) : sessionIds(String(raw.body ?? '')),
   number: Number(raw.number),
   title: String(raw.title ?? ''),
   url: String(raw.html_url ?? raw.url ?? ''),
@@ -422,7 +424,9 @@ export async function loadFiles(
   ])
 }
 
-const LIST_JQ = '.[] | {number, title, html_url, draft, head: .head.ref, user: .user.login}'
+// 本文は長いので、中のセッションの ID だけを持ってくる。
+const LIST_JQ =
+  '.[] | {number, title, html_url, draft, head: .head.ref, user: .user.login, sessions: [(.body // "") | scan("session_[A-Za-z0-9]+")]}'
 
 // 開いている PR を全部。
 export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut: boolean }> {
@@ -447,6 +451,7 @@ export async function loadList($: Engine): Promise<{ items: PrListItem[]; isCut:
           isDraft: raw.isDraft === true,
           reviewDecision: String(raw.reviewDecision ?? ''),
           ci: ciSummary(toChecks(raw.statusCheckRollup)),
+          sessions: sessionIds(String(raw.body ?? '')),
         }))
         return { items, isCut: items.length >= LIST_LIMIT }
       },
@@ -484,6 +489,17 @@ export function createdPrs(text: string): { repo: string; number: number }[] {
     const repo = m[1]
     const number = Number(m[2])
     if (repo && !found.some(f => f.repo === repo && f.number === number)) found.push({ repo, number })
+  }
+  return found
+}
+
+// Claude Code のセッションの ID を、前置き（session_ / cse_）を除いた形で拾う。PR の本文の
+// https://claude.ai/code/session_… も、環境の cse_… も、create_session の答えも同じ形になる。
+export function sessionIds(text: string): string[] {
+  const found: string[] = []
+  for (const m of text.matchAll(/\b(?:session|cse)_([A-Za-z0-9]{8,})/g)) {
+    const id = m[1]
+    if (id && !found.includes(id)) found.push(id)
   }
   return found
 }

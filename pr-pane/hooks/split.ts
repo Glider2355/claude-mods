@@ -61,41 +61,28 @@ export function splitRows(patch: string): SplitRow[] {
   return rows
 }
 
-// 全角の字は 2 桁を取る。揃えるときは字数でなく桁で数える。
-function charWidth(code: number) {
-  if (
-    (code >= 0x1100 && code <= 0x115f) ||
-    (code >= 0x2e80 && code <= 0xa4cf) ||
-    (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe30 && code <= 0xfe4f) ||
-    (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f300 && code <= 0x1faff) ||
-    (code >= 0x20000 && code <= 0x3fffd)
-  ) {
-    return 2
+// patch の先頭 max 行だけにする。途中で切った最後の hunk は、@@ の行数を残した行に合わせて
+// 書き直す（合わないと diff として読めず、ただの文字として出る）。
+export function cutPatch(patch: string, max: number): string {
+  const lines = patch.split('\n')
+  if (lines.length <= max) return patch
+  const kept = lines.slice(0, max)
+  let header = -1
+  for (let i = kept.length - 1; i >= 0; i--) {
+    if (HUNK.test(kept[i] ?? '')) {
+      header = i
+      break
+    }
   }
-  return 1
-}
-
-export function displayWidth(text: string) {
-  let width = 0
-  for (const ch of text) width += charWidth(ch.codePointAt(0) ?? 0)
-  return width
-}
-
-// 桁 width に収め、足りない分は空白で埋める。収まらなければ末尾を … にする。
-export function fit(raw: string, width: number) {
-  const text = raw.replace(/\t/g, '  ')
-  if (displayWidth(text) <= width) return text + ' '.repeat(width - displayWidth(text))
-  let out = ''
-  let used = 0
-  for (const ch of text) {
-    const w = charWidth(ch.codePointAt(0) ?? 0)
-    if (used + w > width - 1) break
-    out += ch
-    used += w
+  if (header < 0) return kept.join('\n')
+  let oldCount = 0
+  let newCount = 0
+  for (const line of kept.slice(header + 1)) {
+    if (line.startsWith('\\')) continue
+    if (line[0] !== '+') oldCount++
+    if (line[0] !== '-') newCount++
   }
-  return `${out}…${' '.repeat(width - 1 - used)}`
+  const m = HUNK.exec(kept[header] ?? '')
+  if (m) kept[header] = `@@ -${m[1]},${oldCount} +${m[2]},${newCount} @@${m[3]}`
+  return kept.join('\n')
 }

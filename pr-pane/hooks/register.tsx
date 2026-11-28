@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import type {
+  ChildSession,
   DiffView,
   PrCheckResult,
   PrFile,
@@ -11,14 +12,16 @@ import type {
   PrSnapshot,
   PrTab,
 } from '../types'
-import { createdPrs, errorText, loadFiles, loadList, loadPr } from './github'
-import { fit, splitRows } from './split'
-import type { Side } from './split'
+import { createdPrs, errorText, loadFiles, loadList, loadPr, sessionIds } from './github'
+import { cutPatch, splitRows } from './split'
+import type { Side, SplitRow } from './split'
 
 const PANE = 'pr-pane'
 const TITLE = 'PR'
 const REFRESH_MS = 30_000
 const FILE_PAGE = 50
+// 1 ファイルで一度に出す行。差分の大きいファイルを開いても、描く量（アプリに送る量）を抑える。
+const ROW_PAGE = 120
 
 // 形を変えたらタグを上げる。前の版が残した値を読まずに捨てる。
 const snapshot = atom(
@@ -40,12 +43,45 @@ const openPaths = atom({ plugin: 'pr-pane', key: 'openPaths' } as const, [] as s
 const fileLimit = atom({ plugin: 'pr-pane', key: 'fileLimit' } as const, FILE_PAGE, {
   shape: 'file-limit-1',
 })
+const rowLimits = atom(
+  { plugin: 'pr-pane', key: 'rowLimits' } as const,
+  {} as Record<string, number>,
+  { shape: 'row-limits-1' },
+)
 const list = atom({ plugin: 'pr-pane', key: 'list' } as const, { kind: 'idle' } as PrList, {
-  shape: 'list-2',
+  shape: 'list-3',
 })
 const created = atom({ plugin: 'pr-pane', key: 'created' } as const, [] as string[], {
   shape: 'created-1',
 })
+const childCreated = atom({ plugin: 'pr-pane', key: 'childCreated' } as const, [] as string[], {
+  shape: 'child-created-1',
+})
+const children = atom({ plugin: 'pr-pane', key: 'children' } as const, [] as ChildSession[], {
+  shape: 'children-1',
+})
+
+// 一覧と概要で PR に付ける印。mine はこのセッション、child は子セッション（サブエージェントか、
+// create_session で作ったセッション）が作ったもの。
+type Origin = 'mine' | 'child' | 'other'
+
+const ORIGIN_MARK: Record<Exclude<Origin, 'other'>, { mark: string; color: string; label: string }> = {
+  mine: { mark: '★', color: 'claude', label: 'このセッション' },
+  child: { mark: '◆', color: 'suggestion', label: '子セッション' },
+}
+
+// このセッションの ID（cse_ を除いた形）。クラウドのセッションでだけ入る。読めない場所では ''。
+let ownSession: string | undefined
+const ownSessionId = async ($: Engine) => {
+  if (ownSession === undefined) {
+    try {
+      ownSession = sessionIds(String((await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID')) ?? ''))[0] ?? ''
+    } catch {
+      ownSession = ''
+    }
+  }
+  return ownSession
+}
 
 // PR の URL から "owner/repo#番号" を作る。作った PR と一覧の PR を突き合わせる鍵。
 const prKey = (url: string) => {
@@ -62,6 +98,13 @@ const diffView = atom({ plugin: 'pr-pane', key: 'diffView' } as const, 'split' a
 let isRefreshing = false
 let isFetchingFiles = false
 let isFetchingList = false
+
+// 取り直した中身が前と同じなら書かない。書くとペイン全体（開いた差分も）が描き直され、
+// クラウドのセッションではそれがまるごとアプリに送られて重い。
+// 最後に書いた中身（時刻を除く）は手元に持ち、比べるために読み直さない。
+const withoutTime = (value: object) => JSON.stringify({ ...value, fetchedAt: 0 })
+let lastSnapshot = ''
+let lastList = ''
 
 async function fetchSnapshot($: Engine): Promise<PrSnapshot> {
   const fetchedAt = Date.now()
@@ -83,6 +126,7 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   if (!(now.kind !== 'idle' && now.prNumber === pr.number)) {
     await update($, openPaths, () => [])
     await update($, fileLimit, () => FILE_PAGE)
+    await update($, rowLimits, () => ({}))
   }
   await update($, files, (): PrFiles => ({ kind: 'loading', prNumber: pr.number, headSha: pr.headSha }))
   try {
@@ -107,15 +151,24 @@ async function fetchFiles($: Engine, pr: PrInfo, force: boolean) {
   }
 }
 
+async function writeList($: Engine, next: PrList) {
+  if (withoutTime(next) === lastList) return
+  lastList = withoutTime(next)
+  await update($, list, () => next)
+}
+
 async function fetchList($: Engine) {
   if (isFetchingList) return
   isFetchingList = true
-  if ((await read($, list)).kind !== 'ok') await update($, list, (): PrList => ({ kind: 'loading' }))
+  if ((await read($, list)).kind !== 'ok') {
+    lastList = ''
+    await update($, list, (): PrList => ({ kind: 'loading' }))
+  }
   try {
     const got = await loadList($)
-    await update($, list, (): PrList => ({ kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() }))
+    await writeList($, { kind: 'ok', items: got.items, isCut: got.isCut, fetchedAt: Date.now() })
   } catch (error) {
-    await update($, list, (): PrList => ({ kind: 'error', message: errorText(error), fetchedAt: Date.now() }))
+    await writeList($, { kind: 'error', message: errorText(error), fetchedAt: Date.now() })
   } finally {
     isFetchingList = false
   }
@@ -126,7 +179,10 @@ async function refresh($: Engine, force = false) {
   isRefreshing = true
   try {
     const next = await fetchSnapshot($)
-    await update($, snapshot, () => next)
+    if (withoutTime(next) !== lastSnapshot) {
+      lastSnapshot = withoutTime(next)
+      await update($, snapshot, () => next)
+    }
     const current = await read($, tab)
     if (current === 'list') await fetchList($)
     if (next.kind === 'ok' && current === 'diff') await fetchFiles($, next.pr, force)
@@ -147,6 +203,7 @@ async function showTab($: Engine, to: PrTab) {
 
 async function choose($: Engine, number: number | null) {
   await update($, selected, () => number)
+  lastSnapshot = ''
   await update($, snapshot, (): PrSnapshot => ({ kind: 'loading' }))
   await update($, tab, () => 'summary' as PrTab)
   await refresh($)
@@ -252,7 +309,24 @@ export const register: Register = on => {
       const text = `${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`
       const keys = createdPrs(text).map(f => `${f.repo}#${f.number}`)
       if (keys.length > 0) {
-        await update($, created, now => [...now, ...keys.filter(k => !now.includes(k))])
+        // サブエージェントの道具の呼び出しには agentId が付く。
+        const agentId = (e as { agentId?: unknown }).agentId
+        const add = (now: string[]) => [...now, ...keys.filter(k => !now.includes(k))]
+        if (typeof agentId === 'string' && agentId !== '') await update($, childCreated, add)
+        else await update($, created, add)
+      }
+    }
+    // 子セッションを作ったら、その ID と push 先のブランチを覚える。子の PR の本文には
+    // https://claude.ai/code/session_… が入るので、一覧ではそれで見分ける。
+    if (/(^|__)create_session$/.test(e.tool) && 'result' in ran) {
+      const answer = ran as { text?: string; result?: unknown }
+      const own = await ownSessionId($)
+      const id = sessionIds(`${answer.text ?? ''}\n${JSON.stringify(answer.result ?? '')}`).find(one => one !== own)
+      const branch = (e as { outcome_branch?: unknown }).outcome_branch
+      if (id) {
+        await update($, children, now =>
+          now.some(c => c.id === id) ? now : [...now, { id, branch: typeof branch === 'string' ? branch : '' }],
+        )
       }
     }
     if (
@@ -271,6 +345,26 @@ export const register: Register = on => {
     const current = await read($, tab)
     const chosen = await read($, selected)
     const madeHere = new Set(await read($, created))
+    const madeByChild = new Set(await read($, childCreated))
+    const kids = await read($, children)
+    const childIds = new Set(kids.map(c => c.id))
+    const childBranches = new Set(kids.map(c => c.branch).filter(b => b !== ''))
+    const own = await ownSessionId($)
+    // 道具の呼び出しで見た作成を先に信じる。サブエージェントの PR の本文には親のセッションの
+    // URL が入るので、本文で「このセッション」と見るのは最後にする。
+    const originOf = (url: string, head: string, sessions: readonly string[]): Origin => {
+      const key = prKey(url)
+      if (madeHere.has(key)) return 'mine'
+      if (madeByChild.has(key)) return 'child'
+      if (sessions.some(id => childIds.has(id)) || childBranches.has(head)) return 'child'
+      if (own !== '' && sessions.includes(own)) return 'mine'
+      return 'other'
+    }
+    const originBadge = (origin: Origin) => {
+      if (origin === 'other') return ''
+      const { mark, color } = ORIGIN_MARK[origin]
+      return <Text color={color}>{mark} </Text>
+    }
 
     const refreshButton = (
       <Button key="refresh" plain onPress={() => refresh($, true)}>
@@ -301,7 +395,16 @@ export const register: Register = on => {
             <Link href={snap.pr.url}>
               #{snap.pr.number} {snap.pr.title}
             </Link>
-            {madeHere.has(prKey(snap.pr.url)) && <Text color="claude">★ このセッションで作った PR</Text>}
+            {(() => {
+              const origin = originOf(snap.pr.url, snap.pr.head, sessionIds(snap.pr.body))
+              if (origin === 'other') return null
+              const { mark, color, label } = ORIGIN_MARK[origin]
+              return (
+                <Text color={color}>
+                  {mark} {label}で作った PR
+                </Text>
+              )
+            })()}
           </Box>
         )
       }
@@ -353,17 +456,29 @@ export const register: Register = on => {
       }
       if (state.items.length === 0) return <Text dimColor>開いている PR はありません。</Text>
       const shownNumber = snap.kind === 'ok' ? snap.pr.number : null
-      // このセッションで作った PR を先に並べる。中の順は GitHub の返した順（新しい順）のまま。
-      const mine = state.items.filter(item => madeHere.has(prKey(item.url)))
-      const others = state.items.filter(item => !madeHere.has(prKey(item.url)))
-      const row = (item: (typeof state.items)[number], isMine: boolean) => {
+      // このセッション、子セッションで作った PR の順に先に並べる。中の順は GitHub の返した順
+      // （新しい順）のまま。
+      const origins = new Map(state.items.map(item => [item.number, originOf(item.url, item.head, item.sessions)]))
+      const mine = state.items.filter(item => origins.get(item.number) === 'mine')
+      const fromChildren = state.items.filter(item => origins.get(item.number) === 'child')
+      const others = state.items.filter(item => origins.get(item.number) === 'other')
+      const counts = [
+        mine.length > 0 ? `★ このセッションで作った ${mine.length} 件` : '',
+        fromChildren.length > 0 ? `◆ 子セッションで作った ${fromChildren.length} 件` : '',
+      ].filter(Boolean)
+      const divider = (label: string) => (
+        <Box marginTop={1}>
+          <Text dimColor>── {label} ──</Text>
+        </Box>
+      )
+      const row = (item: (typeof state.items)[number], origin: Origin) => {
         const ci = CHECK_MARK[item.ci]
         const review = REVIEW_LABEL[item.reviewDecision]
         return (
           <Box flexDirection="column" marginTop={1}>
             <Button key={`pr:${item.number}`} plain onPress={() => choose($, item.number)}>
               {item.number === shownNumber ? '● ' : ''}
-              {isMine ? <Text color="claude">★ </Text> : ''}
+              {originBadge(origin)}
               <Text color={ci.color}>{ci.mark}</Text> #{item.number} {item.title}
             </Button>
             <Text dimColor wrap="truncate-end">
@@ -379,16 +494,15 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Text dimColor>
             開いている PR {state.items.length} 件
-            {mine.length > 0 ? `（★ このセッションで作った ${mine.length} 件）` : ''}。押すとその PR を開く
+            {counts.length > 0 ? `（${counts.join('・')}）` : ''}。押すとその PR を開く
           </Text>
           {state.isCut && <Text color="warning">多すぎるため、一部だけ出しています。</Text>}
-          {mine.map(item => row(item, true))}
-          {mine.length > 0 && others.length > 0 && (
-            <Box marginTop={1}>
-              <Text dimColor>── ほかの PR ──</Text>
-            </Box>
-          )}
-          {others.map(item => row(item, false))}
+          {mine.length > 0 && divider('★ このセッションで作った PR')}
+          {mine.map(item => row(item, 'mine'))}
+          {fromChildren.length > 0 && divider('◆ 子セッションで作った PR')}
+          {fromChildren.map(item => row(item, 'child'))}
+          {counts.length > 0 && others.length > 0 && divider('ほかの PR')}
+          {others.map(item => row(item, 'other'))}
         </Box>
       )
     }
@@ -447,37 +561,37 @@ export const register: Register = on => {
       return text === '' ? <Text dimColor>説明はありません。</Text> : <Markdown text={text} />
     }
 
-    // 左に前、右に後。1 行を 1 つの Text にし、桁を揃えて区切り │ の位置を合わせる。
+    // 左に前、右に後。1 行を横並びの Box にし、左右の半分を幅 50% ずつの Box に入れる。
+    // 空白で桁を埋めて揃えるやり方は、端末でしか揃わない（アプリは桁の数え方が違い、
+    // 行が端で切れて右が見えなくなる）。半分ずつの Box なら、どの画面でも左右に並ぶ。
+    // アプリは Text の中の Text を描かないことがあるので、1 つの半分は 1 つの Text だけにする。
     // 消した行は赤、足した行は緑の地にする。言語の色は Code でしか付かず、Code は行ごとに
     // 枠とコピーボタンが付いて読みにくいので、言語の色は「まとめて出す」に任せる。
-    const splitPatch = (file: PrFile) => {
-      const rows = splitRows(file.patch)
+    const splitPatch = (rows: SplitRow[]) => {
       const maxNo = rows.reduce(
         (n, row) => (row.kind === 'line' ? Math.max(n, row.left.no ?? 0, row.right.no ?? 0) : n),
         0,
       )
       const noWidth = String(maxNo).length
-      const half = Math.max(16, Math.floor((e.props.bodyColumns - 1) / 2))
-      const textWidth = half - noWidth - 3
       const side = (one: Side) => (
-        <Text backgroundColor={SIDE_BACKGROUND[one.kind]}>
-          <Text dimColor>{one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)}</Text>
-          {` ${SIDE_MARK[one.kind]} ${fit(one.text, textWidth)}`}
-        </Text>
+        <Box width="50%" flexShrink={1} overflow="hidden" backgroundColor={SIDE_BACKGROUND[one.kind]}>
+          <Text wrap="truncate-end">
+            {`${one.no === null ? ' '.repeat(noWidth) : String(one.no).padStart(noWidth)} ${SIDE_MARK[one.kind]} ${one.text.replace(/\t/g, '  ')}`}
+          </Text>
+        </Box>
       )
       return (
-        <Box flexDirection="column" overflowX="scroll">
+        <Box flexDirection="column" mono>
           {rows.map(row =>
             row.kind === 'hunk' ? (
               <Text dimColor wrap="truncate-end">
                 {row.text}
               </Text>
             ) : (
-              <Text mono wrap="truncate-end">
+              <Box flexDirection="row" gap={1}>
                 {side(row.left)}
-                <Text dimColor>│</Text>
                 {side(row.right)}
-              </Text>
+              </Box>
             ),
           )}
         </Box>
@@ -504,6 +618,7 @@ export const register: Register = on => {
       }
       const opened = new Set(await read($, openPaths))
       const limit = await read($, fileLimit)
+      const rowLimit = await read($, rowLimits)
       const toggle = (path: string) =>
         update($, openPaths, paths =>
           paths.includes(path) ? paths.filter(p => p !== path) : [...paths, path],
@@ -541,14 +656,39 @@ export const register: Register = on => {
                   (file.patch === '' ? (
                     <Text dimColor>差分が大きすぎるかバイナリのため、ここでは出せません。</Text>
                   ) : (
-                    <Box flexDirection="column">
-                      {view === 'split' ? (
-                        splitPatch(file)
-                      ) : (
-                        <Code source={file.patch} format="diff" path={file.path} wrap="truncate-end" />
-                      )}
-                      {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
-                    </Box>
+                    (() => {
+                      const shown = rowLimit[file.path] ?? ROW_PAGE
+                      // 「まとめて出す」も同じだけの行で切る。
+                      const rows = splitRows(file.patch)
+                      const lines = file.patch.split('\n')
+                      const rest = view === 'split' ? rows.length - shown : lines.length - shown
+                      return (
+                        <Box flexDirection="column">
+                          {view === 'split' ? (
+                            splitPatch(rows.slice(0, shown))
+                          ) : (
+                            <Code
+                              source={cutPatch(file.patch, shown)}
+                              format="diff"
+                              path={file.path}
+                              wrap="truncate-end"
+                            />
+                          )}
+                          {rest > 0 && (
+                            <Button
+                              key={`more-rows:${file.path}`}
+                              plain
+                              onPress={() =>
+                                update($, rowLimits, now => ({ ...now, [file.path]: shown + ROW_PAGE }))
+                              }
+                            >
+                              ほか {rest} 行（{ROW_PAGE} 行ずつ出す）
+                            </Button>
+                          )}
+                          {file.isPatchCut && <Text dimColor>（長いので途中までです）</Text>}
+                        </Box>
+                      )
+                    })()
                   ))}
               </Box>
             )
@@ -585,7 +725,7 @@ export const register: Register = on => {
           {await content()}
         </Box>
         <Box flexDirection="row" gap={1} marginTop={1}>
-          {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に取得</Text>}
+          {fetchedAt !== undefined && <Text dimColor>{clockText(fetchedAt)} に更新</Text>}
           {refreshButton}
         </Box>
       </Box>
