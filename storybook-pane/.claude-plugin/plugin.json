@@ -1,0 +1,6 @@
+{
+  "name": "storybook-pane",
+  "version": "0.1.0",
+  "description": "Storybook の story を、チャットの横のペインに出し続ける。title のツリー・args（meta から継いだものも）・argTypes・story のコード・MDX の本文と、起動している Storybook でその story を開くリンク。Claude が書き換えた story と component に印を付ける",
+  "types": "./types/index.d.ts"
+}

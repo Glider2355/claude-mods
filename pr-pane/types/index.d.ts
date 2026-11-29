@@ -131,6 +131,8 @@ declare module 'claude-code' {
     'pr-pane': {
       // ペインが開いているか。閉じているあいだ、デスクトップアプリのプロンプトの上に「開く」を出す。
       isOpen: Shaped<boolean>
+      // ほかの mod と、プロンプトの上の「開く」ボタンを 1 行にまとめる仕組みの版（hooks/launcher.tsx）。
+      launcher: number
       snapshot: Shaped<PrSnapshot>
       tab: Shaped<PrTab>
       files: Shaped<PrFiles>
@@ -170,6 +172,15 @@ declare module 'claude-code' {
       repoDirs: Shaped<RepoDir[]>
       // そのうち、今出しているリポジトリのフォルダ。'' は作業フォルダそのもの。
       repoDir: Shaped<string>
+    }
+    // プロンプトの上の「開く」ボタンを 1 行にまとめるために読む、ほかの mod の値。書くのはその mod だけ。
+    'context-pane': {
+      isOpen: Shaped<boolean>
+      launcher: number
+    }
+    'storybook-pane': {
+      isOpen: Shaped<boolean>
+      launcher: number
     }
   }
 }

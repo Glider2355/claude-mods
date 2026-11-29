@@ -13,7 +13,15 @@ async function eventually(check: () => Promise<boolean>) {
 const BAND = {
   plugin: 'pr-pane',
   component: 'AbovePrompt',
-  props: { hasSurvey: false, maxRows: 5, bodyColumns: 80, view: {} },
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 5,
+    bodyColumns: 80,
+    scroll: { offset: 0, bodyRows: 5 },
+    view: {},
+  },
 } as const
 
 test('デスクトップの右クリックのメニューから、ペインを開ける', async ($, on) => {
