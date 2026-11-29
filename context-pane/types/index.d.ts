@@ -68,6 +68,8 @@ declare module 'claude-code' {
     'context-pane': {
       // ペインが開いているか。閉じているあいだ、デスクトップアプリのプロンプトの上に「開く」を出す。
       isOpen: Shaped<boolean>
+      // ほかの mod と、プロンプトの上の「開く」ボタンを 1 行にまとめる仕組みの版（hooks/launcher.tsx）。
+      launcher: number
       entries: Shaped<Entry[]>
       usage: Shaped<Usage>
       tab: Shaped<Tab>
@@ -84,6 +86,15 @@ declare module 'claude-code' {
       isMemorySeeded: Shaped<boolean>
       // 作業フォルダ。道を短く出すのに使う。
       cwd: Shaped<string>
+    }
+    // プロンプトの上の「開く」ボタンを 1 行にまとめるために読む、ほかの mod の値。書くのはその mod だけ。
+    'pr-pane': {
+      isOpen: Shaped<boolean>
+      launcher: number
+    }
+    'storybook-pane': {
+      isOpen: Shaped<boolean>
+      launcher: number
     }
   }
 }

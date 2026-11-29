@@ -6,6 +6,7 @@ Claude Code の mod（見た目や振る舞いを足すプラグイン）の置�
 | --- | --- |
 | [pr-pane](./pr-pane) | GitHub の PR と issue を、チャットの横のペインに出し続ける。PR の一覧・概要・説明・差分（フォルダのツリーと、ファイルごとの差分。左右に並べる / まとめて出す）、issue の一覧・本文・コメント、このセッションと子セッションが扱っている issue / PR（★ / ◆ の印と「担当」タブ） |
 | [context-pane](./context-pane) | スキル・CLAUDE.md・md などのファイルを何回読み、コンテキストウィンドウをどれだけ使っているかを、チャットの横のペインに出し続ける。`/context` と同じ内訳（常駐するもの・道具ごと）も並べる |
+| [storybook-pane](./storybook-pane) | Storybook の story を、チャットの横のペインに出し続ける。title のツリー、story ごとの args（meta から継いだものも）・argTypes・コード、MDX の本文、起動している Storybook でその story を開くリンク。Claude が書き換えた story と component に印（★）を付ける |
 
 ## 入れ方
 
@@ -19,6 +20,10 @@ Claude Code の mod（見た目や振る舞いを足すプラグイン）の置�
 /plugin install context-pane --marketplace Glider2355/claude-mods
 ```
 
+```
+/plugin install storybook-pane --marketplace Glider2355/claude-mods
+```
+
 シェルから:
 
 ```bash
@@ -29,13 +34,19 @@ claude plugin install pr-pane --marketplace Glider2355/claude-mods
 claude plugin install context-pane --marketplace Glider2355/claude-mods
 ```
 
+```bash
+claude plugin install storybook-pane --marketplace Glider2355/claude-mods
+```
+
 デスクトップアプリ（`/plugin` が使えないとき）: プロンプトの横の + → Plugins → Add marketplace に `Glider2355/claude-mods` を入れ、Add plugin。
 
 claude.ai（クラウドのセッションでも使う）: プラグインのページの「追加」→「マーケットプレイスを追加」に `Glider2355/claude-mods` を入れる。
 
 ## デスクトップアプリから開く
 
-デスクトップアプリでは、ペインを閉じているあいだ、プロンプトのすぐ上に「PR のペインを開く」「コンテキストのペインを開く」のボタンが出る。押すと開き、ボタンは消える。`/pr-pane`・`/context-pane` と打たなくてよい。
+デスクトップアプリでは、ペインを閉じているあいだ、プロンプトのすぐ上に `ペインを開く  PR  コンテキスト  Storybook` のボタンが 1 行に並ぶ（閉じているペインのぶんだけ）。押すと開き、そのボタンは消える。`/pr-pane`・`/context-pane`・`/storybook-pane` と打たなくてよい。
+
+プロンプトの上の帯は mod ごとに 1 行ずつ縦に積まれるので、入っている mod のうち 1 つ（pr-pane → context-pane → storybook-pane の順で先のもの）だけが行を出し、ほかの mod のボタンもそこに並べる。ほかの mod のボタンは、その mod のスラッシュコマンドを走らせて開く（Claude が答えている途中なら、答え終わってから開く）。この仕組みは pr-pane 0.9.0・context-pane 0.4.0・storybook-pane 0.1.0 から。それより前の版は、自分の行を別に出す。
 
 会話の上を右クリックしたメニューにも同じ行を足しているが、クラウドのセッションでは、アプリがこのメニューを mod に聞かないので出ない。
 
@@ -103,6 +114,26 @@ mod を途中から入れたセッションや、再開したセッションで�
 
 読むだけで、会話にも道具の結果にも手を入れない。
 
+## storybook-pane
+
+作業フォルダの下の `*.stories.*`（CSF 2・3 と、CSF の factory の `meta.story()`）と、Storybook の MDX（`<Meta` か `@storybook/` を含む `.mdx`）と、`.storybook` を探して並べる。Storybook を実行せずに、ファイルを文字のまま読む。
+
+- 上: Storybook の版と framework（`.storybook/main` と `package.json` から）、起動しているか（`● 起動中` / `○ 止まっています`）と、その URL。止まっていれば起動のコマンド（`pnpm storybook` など）を出す
+- 一覧: Storybook の左と同じ title のツリー（`Example/Button`）。フォルダを押すと開け閉めし、component を押すとその story が並ぶ。`▶ play` は play 関数のある story。数は story の数、`docs` は autodocs か MDX のあるもの
+  - 名前で探す（title・component・story の名前）。`★ 触った` で、このセッションで Claude が書き換えた story と、書き換えた component を使う story だけにする
+  - title の無いファイルは、Storybook と同じく、`.storybook/main` の `stories` のフォルダからの道で title を作る
+- story（押した先）: 名前・tags・id・ファイルと行、`Storybook で開く` と `Docs` のリンク、説明（`/** */` か `parameters.docs.description.story`）、args（story のものが先、meta から継いだものは `← meta` を付けて薄く）、argTypes（control・options・action）、story のコード（`Name.args = ...` のような、あとから足した文も）、meta のコード（押すと出る）、前後の story へのボタン
+- 概要（component の「概要」）: component とそのファイル、説明、story の一覧と args、meta の args・argTypes、MDX の本文（`<Canvas of={...} />` は `▣ Canvas: ...` の 1 行にする）
+
+起動している Storybook は、`package.json` の `storybook dev -p 6007` の番号の `http://localhost:<番号>`（無ければ 6006）の `index.json` を読んで確かめる。ペインを開いているあいだは 30 秒ごとと、`storybook` を含む Bash のあとに確かめ直す。別の URL を見るときは `/storybook-pane http://localhost:9009`、元に戻すときは `/storybook-pane auto`（このセッションのあいだだけ覚える）。起動している Storybook に無い id の story には `Storybook に無い` と出す。
+
+Claude が Write / Edit で story のファイルを書き換えると、そのファイルだけを読み直す。`git checkout`・`git pull`・`rm`・`mv` などのあとは、全体を探し直す。「更新」でも探し直す。
+
+- `node_modules`・`dist`・`build`・`storybook-static`・`.` で始まるフォルダ（`.storybook` は別）は探さない。フォルダは 4000 個・深さ 12・ファイルは 1500 個まで
+- ペインに Web ページは埋め込めないので、Storybook の画面（描いた component）は出せない。リンクから、ブラウザの Storybook で開く
+- クラウドのセッションでは、コンテナの中で起動した Storybook（`localhost`）は、手元のブラウザからは開けない。ペインの `● 起動中` と `Storybook に無い` の印は、コンテナの中から確かめたもの
+- 文字のまま読むので、args を関数で組み立てる・ほかのファイルから story を読み込む、のような書き方は、値をそのまま（`{...base}` など）出す
+
 ## 直すとき
 
 ```bash
@@ -111,6 +142,10 @@ claude plugin test pr-pane
 
 ```bash
 claude plugin test context-pane
+```
+
+```bash
+claude plugin test storybook-pane
 ```
 
 ```bash
